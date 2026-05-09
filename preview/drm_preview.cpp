@@ -11,9 +11,7 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
-#include <cstring>
 #include <optional>
-#include <sys/mman.h>
 
 #include "core/options.hpp"
 #include "hdmi_utils.hpp"
@@ -51,14 +49,12 @@ public:
 private:
 	struct Buffer
 	{
-		Buffer() : fd(-1), size(0), bo_handle(0), fb_handle(0), map(nullptr), dumb_handle(0) {}
+		Buffer() : fd(-1) {}
 		int fd;
 		size_t size;
 		StreamInfo info;
 		uint32_t bo_handle;
 		unsigned int fb_handle;
-		void *map;
-		uint32_t dumb_handle;
 	};
 	void makeBuffer(int fd, size_t size, StreamInfo const &info, Buffer &buffer);
 	void findCrtc();
@@ -634,36 +630,16 @@ void DrmPreview::makeOverlayBuffer(int fd, size_t size, StreamInfo const &info, 
 	buffer.fd = fd;
 	buffer.size = size;
 	buffer.info = info;
-	buffer.bo_handle = 0;
-	buffer.fb_handle = 0;
-	buffer.map = nullptr;
-	buffer.dumb_handle = 0;
 
-	drm_mode_create_dumb create = {};
-	create.width = info.width;
-	create.height = info.height;
-	create.bpp = 32;
+	if (drmPrimeFDToHandle(drmfd_, fd, &buffer.bo_handle))
+		throw std::runtime_error("drmPrimeFDToHandle failed for overlay fd " + std::to_string(fd));
 
-	if (drmIoctl(drmfd_, DRM_IOCTL_MODE_CREATE_DUMB, &create) < 0)
-		throw std::runtime_error("DRM_IOCTL_MODE_CREATE_DUMB failed: " + std::string(ERRSTR));
-
-	buffer.dumb_handle = create.handle;
-
-	uint32_t pitches[4] = { info.stride, 0, 0, 0 };
 	uint32_t offsets[4] = { 0, 0, 0, 0 };
-	uint32_t bo_handles[4] = { buffer.dumb_handle, 0, 0, 0 };
+	uint32_t pitches[4] = { info.stride, 0, 0, 0 };
+	uint32_t bo_handles[4] = { buffer.bo_handle, 0, 0, 0 };
 
 	if (drmModeAddFB2(drmfd_, info.width, info.height, overlay_fourcc_, bo_handles, pitches, offsets, &buffer.fb_handle, 0))
 		throw std::runtime_error("drmModeAddFB2 failed for overlay: " + std::string(ERRSTR));
-
-	drm_mode_map_dumb map = {};
-	map.handle = buffer.dumb_handle;
-	if (drmIoctl(drmfd_, DRM_IOCTL_MODE_MAP_DUMB, &map) < 0)
-		throw std::runtime_error("DRM_IOCTL_MODE_MAP_DUMB failed: " + std::string(ERRSTR));
-
-	buffer.map = mmap(NULL, buffer.size, PROT_READ | PROT_WRITE, MAP_SHARED, drmfd_, map.offset);
-	if (buffer.map == MAP_FAILED)
-		throw std::runtime_error("mmap failed for overlay buffer");
 }
 
 void DrmPreview::Show(int fd, libcamera::Span<uint8_t> span, StreamInfo const &info)
@@ -696,11 +672,6 @@ void DrmPreview::ShowOverlay(int fd, libcamera::Span<uint8_t> span, StreamInfo c
 	if (buffer.fd == -1)
 		makeOverlayBuffer(fd, span.size(), info, buffer);
 
-	if (!buffer.map)
-		throw std::runtime_error("overlay buffer map unavailable");
-
-	memcpy(buffer.map, span.data(), span.size());
-
 	unsigned int x_off = 0, y_off = 0;
 	unsigned int w = width_, h = height_;
 	if (info.width * height_ > width_ * info.height)
@@ -715,34 +686,8 @@ void DrmPreview::ShowOverlay(int fd, libcamera::Span<uint8_t> span, StreamInfo c
 		done_callback_(last_overlay_fd_);
 	last_overlay_fd_ = fd;
 }
-
-void DrmPreview::Reset()
-{
-	for (auto &it : buffers_)
-	{
-		drmModeRmFB(drmfd_, it.second.fb_handle);
-		drm_gem_close gem_close = {};
 		gem_close.handle = it.second.bo_handle;
 		if (drmIoctl(drmfd_, DRM_IOCTL_GEM_CLOSE, &gem_close) < 0)
-			LOG(1, "DRM_IOCTL_GEM_CLOSE failed");
-	}
-	buffers_.clear();
-	last_fd_ = -1;
-
-	for (auto &it : overlay_buffers_)
-	{
-		drmModeRmFB(drmfd_, it.second.fb_handle);
-		if (it.second.map)
-			munmap(it.second.map, it.second.size);
-		if (it.second.dumb_handle)
-		{
-			drm_mode_destroy_dumb destroy = {};
-			destroy.handle = it.second.dumb_handle;
-			drmIoctl(drmfd_, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
-		}
-		drm_gem_close gem_close = {};
-		gem_close.handle = it.second.bo_handle;
-		if (it.second.bo_handle && drmIoctl(drmfd_, DRM_IOCTL_GEM_CLOSE, &gem_close) < 0)
 			LOG(1, "DRM_IOCTL_GEM_CLOSE failed");
 	}
 	overlay_buffers_.clear();
@@ -755,17 +700,9 @@ void DrmPreview::ResetOverlay()
 	for (auto &it : overlay_buffers_)
 	{
 		drmModeRmFB(drmfd_, it.second.fb_handle);
-		if (it.second.map)
-			munmap(it.second.map, it.second.size);
-		if (it.second.dumb_handle)
-		{
-			drm_mode_destroy_dumb destroy = {};
-			destroy.handle = it.second.dumb_handle;
-			drmIoctl(drmfd_, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
-		}
 		drm_gem_close gem_close = {};
 		gem_close.handle = it.second.bo_handle;
-		if (it.second.bo_handle && drmIoctl(drmfd_, DRM_IOCTL_GEM_CLOSE, &gem_close) < 0)
+		if (drmIoctl(drmfd_, DRM_IOCTL_GEM_CLOSE, &gem_close) < 0)
 			LOG(1, "DRM_IOCTL_GEM_CLOSE failed");
 	}
 	overlay_buffers_.clear();

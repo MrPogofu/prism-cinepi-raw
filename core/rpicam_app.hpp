@@ -269,9 +269,6 @@ private:
 	uint32_t preview_frames_displayed_ = 0;
 	uint32_t preview_frames_dropped_ = 0;
 	std::thread preview_thread_;
-	std::vector<uint8_t> overlay_pixels_;
-	StreamInfo overlay_info_;
-	bool overlay_info_valid_ = false;
 	// For setting camera controls.
 	std::mutex control_mutex_;
 	ControlList controls_;
