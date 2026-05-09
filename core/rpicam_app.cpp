@@ -262,6 +262,21 @@ void RPiCamApp::CloseCamera()
 		LOG(2, "Camera closed");
 }
 
+void RPiCamApp::SetPostProcessingStageEnabled(std::string const &name, bool enabled)
+{
+	post_processor_.SetStageEnabled(name, enabled);
+}
+
+bool RPiCamApp::IsPostProcessingStageEnabled(std::string const &name) const
+{
+	return post_processor_.IsStageEnabled(name);
+}
+
+std::vector<std::string> RPiCamApp::PostProcessingStageNames() const
+{
+	return post_processor_.StageNames();
+}
+
 Mode RPiCamApp::selectMode(const Mode &mode) const
 {
 	auto scoreFormat = [](double desired, double actual) -> double

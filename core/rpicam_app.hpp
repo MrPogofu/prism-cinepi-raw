@@ -132,6 +132,10 @@ public:
 	void OpenCamera();
 	void CloseCamera();
 
+	void SetPostProcessingStageEnabled(std::string const &name, bool enabled);
+	bool IsPostProcessingStageEnabled(std::string const &name) const;
+	std::vector<std::string> PostProcessingStageNames() const;
+
 	void ConfigureViewfinder();
 	void ConfigureStill(unsigned int flags = FLAG_STILL_NONE);
 	void ConfigureVideo(unsigned int flags = FLAG_VIDEO_NONE, uint8_t thumbnailFactor = 0);

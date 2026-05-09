@@ -567,7 +567,15 @@ void CinePIController::mainThread(){
         if (it != handlers.end()) {
             it->second(r);
         }
-        
+        else if (msg.rfind(POSTPROCESSING_CONTROL_PREFIX, 0) == 0) {
+            std::string stage_name = msg.substr(sizeof(POSTPROCESSING_CONTROL_PREFIX) - 1);
+            if (r) {
+                bool enabled = std::stoi(*r) != 0;
+                app_->SetPostProcessingStageEnabled(stage_name, enabled);
+                console->info("Post-processing stage '{}' {}", stage_name, enabled ? "enabled" : "disabled");
+            }
+        }
+
         redis_->bgsave();
     });
 

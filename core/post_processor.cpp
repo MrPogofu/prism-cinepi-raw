@@ -34,6 +34,7 @@ void PostProcessor::Read(std::string const &filename)
 		{
 			LOG(1, "Reading post processing stage \"" << key_and_value.first << "\"");
 			stage->Read(key_and_value.second);
+			stage_enabled_[stage->Name()] = true;
 			stages_.push_back(StagePtr(stage));
 		}
 		else
@@ -95,6 +96,9 @@ void PostProcessor::Process(CompletedRequestPtr &request)
 		bool drop_request = false;
 		for (auto &stage : stages_)
 		{
+			if (!IsStageEnabled(stage->Name()))
+				continue;
+
 			if (stage->Process(request))
 			{
 				drop_request = true;
@@ -163,4 +167,29 @@ void PostProcessor::Teardown()
 	{
 		stage->Teardown();
 	}
+}
+
+void PostProcessor::SetStageEnabled(std::string const &name, bool enabled)
+{
+	std::lock_guard<std::mutex> lock(stage_state_mutex_);
+	auto it = stage_enabled_.find(name);
+	if (it != stage_enabled_.end())
+		it->second = enabled;
+}
+
+bool PostProcessor::IsStageEnabled(std::string const &name) const
+{
+	std::lock_guard<std::mutex> lock(stage_state_mutex_);
+	auto it = stage_enabled_.find(name);
+	return it == stage_enabled_.end() ? true : it->second;
+}
+
+std::vector<std::string> PostProcessor::StageNames() const
+{
+	std::lock_guard<std::mutex> lock(stage_state_mutex_);
+	std::vector<std::string> names;
+	names.reserve(stage_enabled_.size());
+	for (auto const &entry : stage_enabled_)
+		names.push_back(entry.first);
+	return names;
 }
