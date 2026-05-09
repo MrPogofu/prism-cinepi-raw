@@ -1193,30 +1193,6 @@ void RPiCamApp::stopPreview()
 	preview_completed_requests_.clear();
 }
 
-static void RenderOverlayGrid(std::vector<uint8_t> &pixels, StreamInfo const &info)
-{
-	unsigned int width = info.width;
-	unsigned int height = info.height;
-	unsigned int stride = info.stride;
-	unsigned int pixels_per_line = stride / 4;
-	uint32_t line_color = 0x80FFFFFF;
-	unsigned int spacing = 64;
-
-	pixels.assign(static_cast<size_t>(height) * stride, 0);
-	for (unsigned int y = 0; y < height; ++y)
-	{
-		uint32_t *row = reinterpret_cast<uint32_t *>(pixels.data() + static_cast<size_t>(y) * stride);
-		bool horizontal_line = (y % spacing) == 0;
-		for (unsigned int x = 0; x < width; ++x)
-		{
-			if (horizontal_line || (x % spacing) == 0 || x == width / 2 || y == height / 2)
-				row[x] = line_color;
-		}
-		for (unsigned int x = width; x < pixels_per_line; ++x)
-			row[x] = 0;
-	}
-}
-
 void RPiCamApp::previewThread()
 {
 	while (true)
@@ -1255,14 +1231,6 @@ void RPiCamApp::previewThread()
 			// the reference to the shared_ptr moves to the map here
 			preview_completed_requests_[fd] = std::move(item.completed_request);
 		}
-		if (!overlay_info_valid_ || overlay_info_.width != info.width || overlay_info_.height != info.height)
-		{
-			overlay_info_ = info;
-			overlay_info_.stride = info.width * 4;
-			overlay_pixels_.resize(static_cast<size_t>(overlay_info_.height) * overlay_info_.stride);
-			RenderOverlayGrid(overlay_pixels_, overlay_info_);
-			overlay_info_valid_ = true;
-		}
 		if (preview_->Quit())
 		{
 			LOG(2, "Preview window has quit");
@@ -1270,7 +1238,6 @@ void RPiCamApp::previewThread()
 		}
 		preview_frames_displayed_++;
 		preview_->Show(fd, span, info);
-		preview_->ShowOverlay(0, libcamera::Span<uint8_t>(overlay_pixels_.data(), overlay_pixels_.size()), overlay_info_);
 		if (!options_->info_text.empty())
 		{
 			std::string s = frame_info.ToString(options_->info_text);

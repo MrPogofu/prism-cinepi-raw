@@ -30,13 +30,9 @@ public:
 	// Display the buffer. You get given the fd back in the BufferDoneCallback
 	// once its available for re-use.
 	virtual void Show(int fd, libcamera::Span<uint8_t> span, StreamInfo const &info) = 0;
-	// Display a separate overlay buffer on top of the preview plane.
-	virtual void ShowOverlay(int fd, libcamera::Span<uint8_t> span, StreamInfo const &info) {}
 	// Reset the preview window, clearing the current buffers and being ready to
 	// show new ones.
 	virtual void Reset() = 0;
-	// Reset overlay buffers and state.
-	virtual void ResetOverlay() {}
 	// Check if preview window has been shut down.
 	virtual bool Quit() { return false; }
 	// Return the maximum image size allowed.
