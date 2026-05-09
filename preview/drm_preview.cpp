@@ -11,7 +11,9 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
+#include <cstring>
 #include <optional>
+#include <sys/mman.h>
 
 #include "core/options.hpp"
 #include "hdmi_utils.hpp"
@@ -31,10 +33,10 @@ public:
     // once it’s available for re‑use.
     void Show(int fd, libcamera::Span<uint8_t> span,
               StreamInfo const &info) override;
-
-    // Reset the preview window, clearing the current buffers and being ready
-    // to show new ones.
+    void ShowOverlay(int fd, libcamera::Span<uint8_t> span,
+                     StreamInfo const &info) override;
     void Reset() override;
+    void ResetOverlay() override;
 
 	    std::thread hotplug_thread_;
     std::atomic<bool> stop_thread_{false};
@@ -49,12 +51,14 @@ public:
 private:
 	struct Buffer
 	{
-		Buffer() : fd(-1) {}
+		Buffer() : fd(-1), size(0), bo_handle(0), fb_handle(0), map(nullptr), dumb_handle(0) {}
 		int fd;
 		size_t size;
 		StreamInfo info;
 		uint32_t bo_handle;
 		unsigned int fb_handle;
+		void *map;
+		uint32_t dumb_handle;
 	};
 	void makeBuffer(int fd, size_t size, StreamInfo const &info, Buffer &buffer);
 	void findCrtc();
@@ -64,6 +68,8 @@ private:
 	uint32_t crtcId_;
 	int crtcIdx_;
 	uint32_t planeId_;
+	uint32_t overlayPlaneId_;
+	uint32_t overlay_fourcc_;
 	unsigned int out_fourcc_;
 	unsigned int x_;
 	unsigned int y_;
@@ -72,7 +78,9 @@ private:
 	unsigned int screen_width_;
 	unsigned int screen_height_;
 	std::map<int, Buffer> buffers_; // map the DMABUF's fd to the Buffer
+	std::map<int, Buffer> overlay_buffers_; // overlay plane buffers
 	int last_fd_;
+	int last_overlay_fd_;
 	unsigned int max_image_width_;
 	unsigned int max_image_height_;
 	bool first_time_;
@@ -284,6 +292,8 @@ void DrmPreview::findPlane()
 	uint32_t best_plane = 0;
 	uint32_t overlay_plane = 0;
 	uint32_t primary_plane = 0;
+	uint32_t overlay_plane_format = 0;
+	bool overlay_supports_preview = false;
 
 	try
 	{
@@ -299,15 +309,27 @@ void DrmPreview::findPlane()
 				continue;
 			}
 
+			bool supports_preview = false;
+			bool supports_overlay_format = false;
 			for (j = 0; j < plane->count_formats; ++j)
 			{
-				if (plane->formats[j] == out_fourcc_)
+				uint32_t fmt = plane->formats[j];
+				if (fmt == out_fourcc_)
+					supports_preview = true;
+				if (fmt == DRM_FORMAT_ARGB8888)
 				{
-					break;
+					supports_overlay_format = true;
+					overlay_plane_format = DRM_FORMAT_ARGB8888;
+				}
+				else if (fmt == DRM_FORMAT_XRGB8888)
+				{
+					supports_overlay_format = true;
+					if (overlay_plane_format != DRM_FORMAT_ARGB8888)
+						overlay_plane_format = DRM_FORMAT_XRGB8888;
 				}
 			}
 
-			if (j == plane->count_formats)
+			if (!supports_preview && !supports_overlay_format)
 			{
 				drmModeFreePlane(plane);
 				continue;
@@ -316,14 +338,21 @@ void DrmPreview::findPlane()
 			auto type = drm_plane_type(drmfd_, plane->plane_id);
 			if (type && (type == "overlay" || type == "Overlay"))
 			{
-				overlay_plane = plane->plane_id;
+				if (supports_overlay_format && !overlay_plane)
+				{
+					overlay_plane = plane->plane_id;
+				}
+				if (supports_preview)
+					overlay_supports_preview = true;
+				if (supports_preview && !best_plane)
+					best_plane = plane->plane_id;
 			}
 			else if (type && (type == "primary" || type == "Primary"))
 			{
-				if (!primary_plane)
+				if (supports_preview && !primary_plane)
 					primary_plane = plane->plane_id;
 			}
-			else if (!best_plane)
+			else if (supports_preview && !best_plane)
 			{
 				best_plane = plane->plane_id;
 			}
@@ -339,14 +368,30 @@ void DrmPreview::findPlane()
 
 	if (primary_plane)
 		planeId_ = primary_plane;
-	else if (overlay_plane)
-		planeId_ = overlay_plane;
 	else if (best_plane)
 		planeId_ = best_plane;
+	else if (overlay_plane && overlay_supports_preview)
+		planeId_ = overlay_plane;
 	else
 	{
 		drmModeFreePlaneResources(planes);
 		throw std::runtime_error("drm: no suitable plane found");
+	}
+
+	if (overlay_plane && overlay_plane != planeId_)
+		overlayPlaneId_ = overlay_plane;
+	else
+		overlayPlaneId_ = 0;
+
+	overlay_fourcc_ = overlay_plane_format;
+
+	if (planeId_)
+	{
+		drm_set_property_int(drmfd_, planeId_, "zpos", 0);
+	}
+	if (overlayPlaneId_)
+	{
+		drm_set_property_int(drmfd_, overlayPlaneId_, "zpos", 1);
 	}
 
 	drmModeFreePlaneResources(planes);
@@ -358,7 +403,11 @@ DrmPreview::DrmPreview(Options const *options,
                        std::optional<uint32_t> connector)
     : Preview(options)
     , forced_connector_(connector)
+    , planeId_(0)
+    , overlayPlaneId_(0)
+    , overlay_fourcc_(DRM_FORMAT_ARGB8888)
     , last_fd_(-1)
+    , last_overlay_fd_(-1)
     , first_time_(true)
 
 {
@@ -473,6 +522,44 @@ done:
 	return ret;
 }
 
+static int drm_set_property_int(int fd, int plane_id, char const *name, int64_t value)
+{
+	drmModeObjectPropertiesPtr properties = nullptr;
+	drmModePropertyPtr prop = nullptr;
+	int ret = -1;
+	properties = drmModeObjectGetProperties(fd, plane_id, DRM_MODE_OBJECT_PLANE);
+
+	for (unsigned int i = 0; i < properties->count_props; i++)
+	{
+		int prop_id = properties->props[i];
+		prop = drmModeGetProperty(fd, prop_id);
+		if (!prop)
+			continue;
+
+		if (drm_property_type_is(prop, DRM_MODE_PROP_RANGE) || drm_property_type_is(prop, DRM_MODE_PROP_SIGNED_RANGE))
+		{
+			if (strstr(prop->name, name))
+			{
+				ret = drmModeObjectSetProperty(fd, plane_id, DRM_MODE_OBJECT_PLANE, prop_id, value);
+				if (ret < 0)
+					LOG(1, "DrmPreview: failed to set integer value " << value << " for property " << name);
+				goto done;
+			}
+		}
+
+		drmModeFreeProperty(prop);
+		prop = nullptr;
+	}
+
+	LOG(1, "DrmPreview: failed to find integer property " << name);
+done:
+	if (prop)
+		drmModeFreeProperty(prop);
+	if (properties)
+		drmModeFreeObjectProperties(properties);
+	return ret;
+}
+
 static std::optional<std::string> drm_plane_type(int fd, uint32_t plane_id)
 {
 	drmModeObjectPropertiesPtr properties = drmModeObjectGetProperties(fd, plane_id, DRM_MODE_OBJECT_PLANE);
@@ -542,6 +629,43 @@ void DrmPreview::makeBuffer(int fd, size_t size, StreamInfo const &info, Buffer 
 		throw std::runtime_error("drmModeAddFB2 failed: " + std::string(ERRSTR));
 }
 
+void DrmPreview::makeOverlayBuffer(int fd, size_t size, StreamInfo const &info, Buffer &buffer)
+{
+	buffer.fd = fd;
+	buffer.size = size;
+	buffer.info = info;
+	buffer.bo_handle = 0;
+	buffer.fb_handle = 0;
+	buffer.map = nullptr;
+	buffer.dumb_handle = 0;
+
+	drm_mode_create_dumb create = {};
+	create.width = info.width;
+	create.height = info.height;
+	create.bpp = 32;
+
+	if (drmIoctl(drmfd_, DRM_IOCTL_MODE_CREATE_DUMB, &create) < 0)
+		throw std::runtime_error("DRM_IOCTL_MODE_CREATE_DUMB failed: " + std::string(ERRSTR));
+
+	buffer.dumb_handle = create.handle;
+
+	uint32_t pitches[4] = { info.stride, 0, 0, 0 };
+	uint32_t offsets[4] = { 0, 0, 0, 0 };
+	uint32_t bo_handles[4] = { buffer.dumb_handle, 0, 0, 0 };
+
+	if (drmModeAddFB2(drmfd_, info.width, info.height, overlay_fourcc_, bo_handles, pitches, offsets, &buffer.fb_handle, 0))
+		throw std::runtime_error("drmModeAddFB2 failed for overlay: " + std::string(ERRSTR));
+
+	drm_mode_map_dumb map = {};
+	map.handle = buffer.dumb_handle;
+	if (drmIoctl(drmfd_, DRM_IOCTL_MODE_MAP_DUMB, &map) < 0)
+		throw std::runtime_error("DRM_IOCTL_MODE_MAP_DUMB failed: " + std::string(ERRSTR));
+
+	buffer.map = mmap(NULL, buffer.size, PROT_READ | PROT_WRITE, MAP_SHARED, drmfd_, map.offset);
+	if (buffer.map == MAP_FAILED)
+		throw std::runtime_error("mmap failed for overlay buffer");
+}
+
 void DrmPreview::Show(int fd, libcamera::Span<uint8_t> span, StreamInfo const &info)
 {
 	Buffer &buffer = buffers_[fd];
@@ -563,22 +687,89 @@ void DrmPreview::Show(int fd, libcamera::Span<uint8_t> span, StreamInfo const &i
 	last_fd_ = fd;
 }
 
+void DrmPreview::ShowOverlay(int fd, libcamera::Span<uint8_t> span, StreamInfo const &info)
+{
+	if (!overlayPlaneId_)
+		return;
+
+	Buffer &buffer = overlay_buffers_[fd];
+	if (buffer.fd == -1)
+		makeOverlayBuffer(fd, span.size(), info, buffer);
+
+	if (!buffer.map)
+		throw std::runtime_error("overlay buffer map unavailable");
+
+	memcpy(buffer.map, span.data(), span.size());
+
+	unsigned int x_off = 0, y_off = 0;
+	unsigned int w = width_, h = height_;
+	if (info.width * height_ > width_ * info.height)
+		h = width_ * info.height / info.width, y_off = (height_ - h) / 2;
+	else
+		w = height_ * info.width / info.height, x_off = (width_ - w) / 2;
+
+	if (drmModeSetPlane(drmfd_, overlayPlaneId_, crtcId_, buffer.fb_handle, 0, x_off + x_, y_off + y_, w, h, 0, 0,
+				buffer.info.width << 16, buffer.info.height << 16))
+		throw std::runtime_error("drmModeSetPlane failed for overlay: " + std::string(ERRSTR));
+	if (last_overlay_fd_ >= 0)
+		done_callback_(last_overlay_fd_);
+	last_overlay_fd_ = fd;
+}
+
 void DrmPreview::Reset()
 {
 	for (auto &it : buffers_)
 	{
 		drmModeRmFB(drmfd_, it.second.fb_handle);
-		// Apparently a "bo_handle" is a "gem" thing, and it needs closing. It feels like there
-		// ought be an API to match "drmPrimeFDToHandle" for this, but I can only find an ioctl.
 		drm_gem_close gem_close = {};
 		gem_close.handle = it.second.bo_handle;
 		if (drmIoctl(drmfd_, DRM_IOCTL_GEM_CLOSE, &gem_close) < 0)
-			// I have no idea what this would mean, so complain and try to carry on...
 			LOG(1, "DRM_IOCTL_GEM_CLOSE failed");
 	}
 	buffers_.clear();
 	last_fd_ = -1;
+
+	for (auto &it : overlay_buffers_)
+	{
+		drmModeRmFB(drmfd_, it.second.fb_handle);
+		if (it.second.map)
+			munmap(it.second.map, it.second.size);
+		if (it.second.dumb_handle)
+		{
+			drm_mode_destroy_dumb destroy = {};
+			destroy.handle = it.second.dumb_handle;
+			drmIoctl(drmfd_, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
+		}
+		drm_gem_close gem_close = {};
+		gem_close.handle = it.second.bo_handle;
+		if (it.second.bo_handle && drmIoctl(drmfd_, DRM_IOCTL_GEM_CLOSE, &gem_close) < 0)
+			LOG(1, "DRM_IOCTL_GEM_CLOSE failed");
+	}
+	overlay_buffers_.clear();
+	last_overlay_fd_ = -1;
 	first_time_ = true;
+}
+
+void DrmPreview::ResetOverlay()
+{
+	for (auto &it : overlay_buffers_)
+	{
+		drmModeRmFB(drmfd_, it.second.fb_handle);
+		if (it.second.map)
+			munmap(it.second.map, it.second.size);
+		if (it.second.dumb_handle)
+		{
+			drm_mode_destroy_dumb destroy = {};
+			destroy.handle = it.second.dumb_handle;
+			drmIoctl(drmfd_, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
+		}
+		drm_gem_close gem_close = {};
+		gem_close.handle = it.second.bo_handle;
+		if (it.second.bo_handle && drmIoctl(drmfd_, DRM_IOCTL_GEM_CLOSE, &gem_close) < 0)
+			LOG(1, "DRM_IOCTL_GEM_CLOSE failed");
+	}
+	overlay_buffers_.clear();
+	last_overlay_fd_ = -1;
 }
 
 // Forward declaration of the real helper that also accepts an
