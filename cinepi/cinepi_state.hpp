@@ -26,7 +26,6 @@
 #define CONTROL_KEY_COLORGAINS "cg_rb"
 #define CONTROL_KEY_SHUTTER_ANGLE "shutter_a"
 #define CONTROL_KEY_SHUTTER_SPEED "shutter_s"
-#define CONTROL_KEY_PREVIEW_TEXT "preview_text"
 
 #define CONTROL_KEY_FRAMERATE "fps"
 #define CONTROL_KEY_WIDTH "width"
