@@ -281,10 +281,6 @@ void DrmPreview::findPlane()
 	if (!planes)
 		throw std::runtime_error("drmModeGetPlaneResources failed: " + std::string(ERRSTR));
 
-	uint32_t best_plane = 0;
-	uint32_t overlay_plane = 0;
-	uint32_t primary_plane = 0;
-
 	try
 	{
 		for (i = 0; i < planes->count_planes; ++i)
@@ -313,40 +309,16 @@ void DrmPreview::findPlane()
 				continue;
 			}
 
-			auto type = drm_plane_type(drmfd_, plane->plane_id);
-			if (type && (type == "overlay" || type == "Overlay"))
-			{
-				overlay_plane = plane->plane_id;
-			}
-			else if (type && (type == "primary" || type == "Primary"))
-			{
-				if (!primary_plane)
-					primary_plane = plane->plane_id;
-			}
-			else if (!best_plane)
-			{
-				best_plane = plane->plane_id;
-			}
+			planeId_ = plane->plane_id;
 
 			drmModeFreePlane(plane);
+			break;
 		}
 	}
 	catch (std::exception const &e)
 	{
 		drmModeFreePlaneResources(planes);
 		throw;
-	}
-
-	if (primary_plane)
-		planeId_ = primary_plane;
-	else if (overlay_plane)
-		planeId_ = overlay_plane;
-	else if (best_plane)
-		planeId_ = best_plane;
-	else
-	{
-		drmModeFreePlaneResources(planes);
-		throw std::runtime_error("drm: no suitable plane found");
 	}
 
 	drmModeFreePlaneResources(planes);
@@ -471,41 +443,6 @@ done:
 	if (properties)
 		drmModeFreeObjectProperties(properties);
 	return ret;
-}
-
-static std::optional<std::string> drm_plane_type(int fd, uint32_t plane_id)
-{
-	drmModeObjectPropertiesPtr properties = drmModeObjectGetProperties(fd, plane_id, DRM_MODE_OBJECT_PLANE);
-	if (!properties)
-		return std::nullopt;
-
-	std::optional<std::string> type;
-	for (unsigned int i = 0; i < properties->count_props; i++)
-	{
-		drmModePropertyPtr prop = drmModeGetProperty(fd, properties->props[i]);
-		if (!prop)
-			continue;
-
-		if (drm_property_type_is(prop, DRM_MODE_PROP_ENUM) && strcmp(prop->name, "type") == 0)
-		{
-			uint64_t value = properties->prop_values[i];
-			for (int j = 0; j < prop->count_enums; j++)
-			{
-				if (prop->enums[j].value == static_cast<int>(value))
-				{
-					type = prop->enums[j].name;
-					break;
-				}
-			}
-		}
-
-		drmModeFreeProperty(prop);
-		if (type)
-			break;
-	}
-
-	drmModeFreeObjectProperties(properties);
-	return type;
 }
 
 static void setup_colour_space(int fd, int plane_id, std::optional<libcamera::ColorSpace> const &cs)
