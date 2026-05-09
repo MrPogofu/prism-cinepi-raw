@@ -25,7 +25,6 @@ if enable_opencv and opencv_dep.found()
         'annotate_cv_stage.cpp',
         'plot_pose_cv_stage.cpp',
         'object_detect_draw_cv_stage.cpp',
-        'focus_peaking_stage.cpp',
     ])
     rpicam_app_dep += opencv_dep
 else

@@ -12,7 +12,6 @@
 #include <future>
 #include <mutex>
 #include <queue>
-#include <unordered_map>
 
 #include "core/completed_request.hpp"
 #include "core/logging.hpp"
@@ -58,8 +57,6 @@ private:
 
 	RPiCamApp *app_;
 	std::vector<StagePtr> stages_;
-	std::unordered_map<std::string, bool> stage_enabled_;
-	std::mutex stage_state_mutex_;
 	void outputThread();
 
 	std::queue<CompletedRequestPtr> requests_;

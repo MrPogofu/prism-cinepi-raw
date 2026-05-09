@@ -225,20 +225,6 @@ redis-cli SET is_recording 0
 redis-cli PUBLISH cp_controls is_recording    # triggers 1 → 0 edge
 ```
 
-## Toggling post-processing stages via Redis
-
-Post-processing stages can be enabled or disabled dynamically using Redis keys prefixed with `postprocessing:`.
-
-```bash
-redis-cli SET postprocessing:annotate_cv_stage 1
-redis-cli PUBLISH cp_controls postprocessing:annotate_cv_stage
-
-redis-cli SET postprocessing:annotate_cv_stage 0
-redis-cli PUBLISH cp_controls postprocessing:annotate_cv_stage
-```
-
-The key value should be `1` to enable or `0` to disable the named stage.
-
 ## Live digital punch-in (center-crop preview)
 
 Via Redis you can punch-in the HDMI preview while leaving the RAW recording untouched – good for C-mount lenses that don’t cover the whole
