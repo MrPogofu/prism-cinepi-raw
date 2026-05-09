@@ -144,6 +144,14 @@ void CinePIController::sync(){
 
     console->critical(11);
 
+    auto preview_text = redis_->get(CONTROL_KEY_PREVIEW_TEXT);
+    if (preview_text && !preview_text->empty())
+    {
+        options_->info_text = *preview_text;
+    }
+
+    console->critical(12);
+
     auto ucm = pipe_replies.get<OptionalString>(11);
     if(ucm){
         options_->ucm = *ucm;
@@ -261,6 +269,24 @@ void CinePIController::process(CompletedRequestPtr &completed_request)
     data["frameCount"] = app_->GetEncoder()->getFrameCount();
     data["bufferSize"] = app_->GetEncoder()->bufferSize();
     data["timestamp"]  = static_cast<Json::Int64>(epoch_ns);   // ← TOD ns
+    data["cameraPort"] = options_->CamPort();
+    data["cameraModel"] = options_->model;
+
+    if (app_->LoresStream()) {
+        StreamInfo lores_info = app_->GetStreamInfo(app_->LoresStream());
+        data["loresWidth"] = lores_info.width;
+        data["loresHeight"] = lores_info.height;
+        data["loresStride"] = lores_info.stride;
+        data["loresPixelFormat"] = lores_info.pixel_format.toString();
+    }
+    if (app_->GetMainStream()) {
+        StreamInfo preview_info = app_->GetStreamInfo(app_->GetMainStream());
+        data["previewWidth"] = preview_info.width;
+        data["previewHeight"] = preview_info.height;
+        data["previewStride"] = preview_info.stride;
+        data["previewPixelFormat"] = preview_info.pixel_format.toString();
+    }
+
     redis_->publish(CHANNEL_STATS, data.toStyledString());
 
     /* cache per-camera timestamp key (TOD ns) */
@@ -400,6 +426,12 @@ void CinePIController::mainThread(){
                 libcamera::ControlList cl;
                 cl.set(libcamera::controls::ExposureTime, shutterTime);
                 app_->SetControls(cl);
+            }
+        }},
+        { CONTROL_KEY_PREVIEW_TEXT, [this](const std::optional<std::string>& r) {
+            if (r)
+            {
+                options_->info_text = *r;
             }
         }},
         { CONTROL_KEY_WIDTH, [this](const std::optional<std::string>& r) {

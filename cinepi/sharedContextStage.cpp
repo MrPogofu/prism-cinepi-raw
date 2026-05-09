@@ -155,7 +155,8 @@ void sharedContextStage::Configure()
 {
     shared_data->raw = app_->GetStreamInfo(app_->RawStream());
     shared_data->isp = app_->GetStreamInfo(app_->GetMainStream());
-    // shared_data->lores = app_->GetStreamInfo(app_->LoresStream());
+    if (app_->LoresStream())
+        shared_data->lores = app_->GetStreamInfo(app_->LoresStream());
 }
 
 #include <chrono>
@@ -175,8 +176,13 @@ bool sharedContextStage::Process(CompletedRequestPtr &completed_request)
         shared_data->fd_isp = completed_request->buffers[app_->GetMainStream()]->planes()[0].fd.get();
         shared_data->raw_length = completed_request->buffers[app_->RawStream()]->planes()[0].length;
         shared_data->isp_length = completed_request->buffers[app_->GetMainStream()]->planes()[0].length;
-        // shared_data->fd_lores = completed_request->buffers[app_->LoresStream()]->planes()[0].fd.get();
-        // shared_data->fdSize[shared_data->active_buffer] = completed_request->buffers[stream_]->planes()[0].length;
+        if (app_->LoresStream()) {
+            shared_data->fd_lores = completed_request->buffers[app_->LoresStream()]->planes()[0].fd.get();
+            shared_data->lores_length = completed_request->buffers[app_->LoresStream()]->planes()[0].length;
+        } else {
+            shared_data->fd_lores = -1;
+            shared_data->lores_length = 0;
+        }
         shared_data->framerate = completed_request->framerate;
         shared_data->sequence = completed_request->sequence;
         parseMetaData(completed_request->metadata);

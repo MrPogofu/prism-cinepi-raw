@@ -92,10 +92,33 @@ class CinePIController : public CinePIState
 
             Json::Value data;
             data["streamConfig"] = cfg.toString();
-            redis_->publish(CHANNEL_STATS,  data.toStyledString());
+            data["cameraPort"] = options_->CamPort();
+            data["cameraModel"] = options_->model;
+            redis_->publish(CHANNEL_STATS, data.toStyledString());
 
             redis_->set(CONTROL_KEY_WIDTH, std::to_string(cfg.size.width));
             redis_->set(CONTROL_KEY_HEIGHT, std::to_string(cfg.size.height));
+            redis_->set("raw_width", std::to_string(cfg.size.width));
+            redis_->set("raw_height", std::to_string(cfg.size.height));
+            redis_->set("raw_stride", std::to_string(cfg.stride));
+            redis_->set("raw_pixel_format", cfg.pixelFormat.toString());
+            redis_->set("camera_model", options_->model);
+            redis_->set("camera_port", options_->CamPort());
+
+            if (app_->LoresStream()) {
+                StreamInfo lores_info = app_->GetStreamInfo(app_->LoresStream());
+                redis_->set("lores_width", std::to_string(lores_info.width));
+                redis_->set("lores_height", std::to_string(lores_info.height));
+                redis_->set("lores_stride", std::to_string(lores_info.stride));
+                redis_->set("lores_pixel_format", lores_info.pixel_format.toString());
+            }
+            if (app_->GetMainStream()) {
+                StreamInfo preview_info = app_->GetStreamInfo(app_->GetMainStream());
+                redis_->set("preview_width", std::to_string(preview_info.width));
+                redis_->set("preview_height", std::to_string(preview_info.height));
+                redis_->set("preview_stride", std::to_string(preview_info.stride));
+                redis_->set("preview_pixel_format", preview_info.pixel_format.toString());
+            }
         }
 
         bool folderOpen;
