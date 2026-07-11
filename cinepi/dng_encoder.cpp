@@ -415,8 +415,23 @@ void DngEncoder::EncodeBuffer2(int fd, size_t size, void *mem, StreamInfo const 
         if (stop_encode_.load(std::memory_order_acquire))
             return;
 
+        // Snapshot the thumbnail (lores Y plane) NOW, while the buffer is
+        // still guaranteed clean. The event loop blends preview overlays
+        // into the live lores buffer right after this call, and the encode
+        // workers run asynchronously — reading the live buffer from them
+        // would bake overlays into the DNG thumbnails.
+        auto thumb = std::make_shared<std::vector<uint8_t>>();
+        if (lomem && loinfo.width && loinfo.height)
+        {
+            thumb->resize((size_t)loinfo.width * loinfo.height);
+            const uint8_t *src = static_cast<const uint8_t *>(lomem);
+            for (unsigned int y = 0; y < loinfo.height; y++)
+                memcpy(thumb->data() + (size_t)y * loinfo.width,
+                       src + (size_t)y * loinfo.stride, loinfo.width);
+        }
+
         std::lock_guard<std::mutex> lock(encode_mutex_);
-        EncodeItem item = { mem, size, info, lomem, losize, loinfo, metadata, timestamp_us, index_++ };
+        EncodeItem item = { mem, size, info, lomem, losize, loinfo, thumb, metadata, timestamp_us, index_++ };
         encode_queue_.push(item);
         encode_cond_var_.notify_one();
     }
@@ -603,10 +618,11 @@ size_t DngEncoder::dng_save([[maybe_unused]] int                /*thread_num*/,
     write_uint32(buf, 0);               /* IFD-0 offset (patched later) */
 
     /* ──  1.  Thumbnail copy (mono 8-bit)  ────────────────────── */
+    /* lomem is the contiguous EncodeItem::thumb snapshot (width == stride) */
     const uint32_t thumbOff   = buf.offset;
     const uint32_t thumbBytes = dng_info.thumbWidth;          /* 1 byte / px */
     for (uint32_t y = 0; y < dng_info.thumbHeight; ++y)
-        write_pod(buf, lomem + y * loinfo.stride, thumbBytes);
+        write_pod(buf, lomem + y * dng_info.thumbWidth, thumbBytes);
     const uint32_t thumbSize = thumbBytes * dng_info.thumbHeight;
 
     /* 2. Raw image copy (packing if 12-bit) ----------------------- */
@@ -892,7 +908,9 @@ void DngEncoder::encodeThread(int num)
             static_cast<const uint8_t *>(mem_buf),
             static_cast<const uint8_t *>(encode_item.mem),
             encode_item.info,
-            static_cast<const uint8_t *>(encode_item.lomem),
+            encode_item.thumb && !encode_item.thumb->empty()
+                ? encode_item.thumb->data()
+                : static_cast<const uint8_t *>(encode_item.lomem),
             encode_item.loinfo,
             encode_item.losize,
             encode_item.met,

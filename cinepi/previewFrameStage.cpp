@@ -109,6 +109,10 @@ public:
 	bool Process(CompletedRequestPtr &completed_request) override;
 	void Teardown() override;
 
+	// display-only overlay blend, invoked from the event loop between
+	// EncodeBuffer() and ShowPreview() via previewFrameBlendDisplay()
+	void BlendDisplay(CompletedRequestPtr &completed_request);
+
 private:
 	void unmapShm();
 	void blendOverlay(uint8_t *frame);
@@ -139,8 +143,11 @@ previewFrameStage::previewFrameStage(RPiCamApp *app) : PostProcessingStage(app)
 	console = spdlog::stdout_color_mt(NAME);
 }
 
+static void unregisterBridge(previewFrameStage *stage);
+
 previewFrameStage::~previewFrameStage()
 {
+	unregisterBridge(this);
 	unmapShm();
 }
 
@@ -322,35 +329,45 @@ void previewFrameStage::blendOverlay(uint8_t *frame)
 
 bool previewFrameStage::Process(CompletedRequestPtr &completed_request)
 {
-	if (!stream_ || !hdr_)
+	if (!stream_ || !hdr_ || !export_frames_)
 		return false;
 
-	BufferWriteSync w(app_, completed_request->buffers[stream_]);
-	libcamera::Span<uint8_t> buffer = w.Get()[0];
+	// Export the *clean* frame. Post-processing runs before the event loop
+	// hands the frame to the encoder and the display, so readers analysing
+	// it (focus peaking, zebras) never see the overlay, and the DNG encoder
+	// snapshots its thumbnail before the overlay is blended in.
+	BufferReadSync r(app_, completed_request->buffers[stream_]);
+	libcamera::Span<uint8_t> buffer = r.Get()[0];
 
-	// 1. Export the *clean* frame first so readers analysing it (focus
-	//    peaking, zebras) never see their own overlay.
-	if (export_frames_)
-	{
-		hdr_->frame_seq++; // odd: writer busy
-		__sync_synchronize();
+	hdr_->frame_seq++; // odd: writer busy
+	__sync_synchronize();
 
-		size_t n = std::min(buffer.size(), (size_t)hdr_->frame_capacity);
-		memcpy(shm_base_ + hdr_->frame_offset, buffer.data(), n);
-		hdr_->frame_bytes = n;
-		hdr_->timestamp_us = monotonic_us();
-		hdr_->frame_count++;
+	size_t n = std::min(buffer.size(), (size_t)hdr_->frame_capacity);
+	memcpy(shm_base_ + hdr_->frame_offset, buffer.data(), n);
+	hdr_->frame_bytes = n;
+	hdr_->timestamp_us = monotonic_us();
+	hdr_->frame_count++;
 
-		__sync_synchronize();
-		hdr_->frame_seq++; // even: stable
-	}
-
-	// 2. Blend the reader-supplied overlay onto the frame that is about to
-	//    be displayed. Skipped while the reader is mid-write (odd seq).
-	if (blend_overlay_ && hdr_->overlay_enable && !(hdr_->overlay_seq & 1))
-		blendOverlay(buffer.data());
+	__sync_synchronize();
+	hdr_->frame_seq++; // even: stable
 
 	return false;
+}
+
+// Called from the cinepi_raw event loop, after EncodeBuffer() (the DNG
+// thumbnail has been snapshotted by then) and just before ShowPreview().
+// Blending here means overlays reach the HDMI preview only — recorded
+// frames and their embedded thumbnails stay clean, so overlays are safe
+// to leave on while recording.
+void previewFrameStage::BlendDisplay(CompletedRequestPtr &completed_request)
+{
+	if (!stream_ || !hdr_ || !blend_overlay_)
+		return;
+	if (!hdr_->overlay_enable || (hdr_->overlay_seq & 1))
+		return;
+
+	BufferWriteSync w(app_, completed_request->buffers[stream_]);
+	blendOverlay(w.Get()[0].data());
 }
 
 void previewFrameStage::Teardown()
@@ -358,9 +375,42 @@ void previewFrameStage::Teardown()
 	unmapShm();
 }
 
+// ── event-loop bridge ────────────────────────────────────────────────────
+// The stage is instantiated by the post-processing framework (from the
+// JSON config), but the display blend has to run from the event loop after
+// the encoder snapshot. A process-wide registration lets cinepi_raw.cpp
+// reach the active stage without owning it.
+
+#include "preview_frame_bridge.hpp"
+
+#include <mutex>
+
+namespace
+{
+std::mutex g_bridge_mutex;
+previewFrameStage *g_bridge = nullptr;
+}
+
+static void unregisterBridge(previewFrameStage *stage)
+{
+	std::lock_guard<std::mutex> lock(g_bridge_mutex);
+	if (g_bridge == stage)
+		g_bridge = nullptr;
+}
+
+void previewFrameBlendDisplay(CompletedRequestPtr &completed_request)
+{
+	std::lock_guard<std::mutex> lock(g_bridge_mutex);
+	if (g_bridge)
+		g_bridge->BlendDisplay(completed_request);
+}
+
 static PostProcessingStage *Create(RPiCamApp *app)
 {
-	return new previewFrameStage(app);
+	previewFrameStage *stage = new previewFrameStage(app);
+	std::lock_guard<std::mutex> lock(g_bridge_mutex);
+	g_bridge = stage;
+	return stage;
 }
 
 static RegisterStage reg(NAME, &Create);

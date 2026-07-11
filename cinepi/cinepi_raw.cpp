@@ -16,6 +16,7 @@
 #include <spdlog/sinks/stdout_color_sinks.h>
 
 #include "cinepi_options.hpp"
+#include "preview_frame_bridge.hpp"
 #include <libcamera/controls.h>
 
 
@@ -181,6 +182,10 @@ static void event_loop(CinePIRecorder &app, CinePIController &controller, CinePI
 		// update for next iteration
 		wasRecording = nowRecording;
 
+		// blend CineMate preview overlays (focus peaking, meters, grids)
+		// into the display frame. Runs after EncodeBuffer so recorded DNGs
+		// and their thumbnails never contain the overlay.
+		previewFrameBlendDisplay(completed_request);
 
 		// show frame on display
 		app.ShowPreview(completed_request, app.LoresStream());//app.GetMainStream());
