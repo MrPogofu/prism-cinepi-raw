@@ -415,19 +415,50 @@ void DngEncoder::EncodeBuffer2(int fd, size_t size, void *mem, StreamInfo const 
         if (stop_encode_.load(std::memory_order_acquire))
             return;
 
-        // Snapshot the thumbnail (lores Y plane) NOW, while the buffer is
-        // still guaranteed clean. The event loop blends preview overlays
-        // into the live lores buffer right after this call, and the encode
-        // workers run asynchronously — reading the live buffer from them
-        // would bake overlays into the DNG thumbnails.
+        // Snapshot the thumbnail (full lores YUV420 frame) NOW, while the
+        // buffer is still guaranteed clean. The event loop blends preview
+        // overlays into the live lores buffer right after this call, and the
+        // encode workers run asynchronously — reading the live buffer from
+        // them would bake overlays into the DNG thumbnails.
+        // The snapshot is stored stride-free: Y (w*h), U (w/2*h/2), V (w/2*h/2)
+        // so dng_save can build a colour RGB thumbnail. If the source buffer
+        // is too small for full YUV420 we fall back to a Y-only (mono) copy.
         auto thumb = std::make_shared<std::vector<uint8_t>>();
         if (lomem && loinfo.width && loinfo.height)
         {
-            thumb->resize((size_t)loinfo.width * loinfo.height);
             const uint8_t *src = static_cast<const uint8_t *>(lomem);
-            for (unsigned int y = 0; y < loinfo.height; y++)
-                memcpy(thumb->data() + (size_t)y * loinfo.width,
-                       src + (size_t)y * loinfo.stride, loinfo.width);
+            const size_t y_size    = (size_t)loinfo.width * loinfo.height;
+            const size_t uv_width  = loinfo.width / 2;
+            const size_t uv_height = loinfo.height / 2;
+            const size_t uv_stride = loinfo.stride / 2;
+            const size_t src_yuv_size = (size_t)loinfo.stride * loinfo.height +
+                                        2 * uv_stride * uv_height;
+
+            if (losize >= src_yuv_size && uv_width && uv_height)
+            {
+                thumb->resize(y_size + 2 * uv_width * uv_height);
+                uint8_t *dst = thumb->data();
+                for (unsigned int y = 0; y < loinfo.height; y++)
+                    memcpy(dst + (size_t)y * loinfo.width,
+                           src + (size_t)y * loinfo.stride, loinfo.width);
+
+                const uint8_t *srcU = src + (size_t)loinfo.stride * loinfo.height;
+                const uint8_t *srcV = srcU + uv_stride * uv_height;
+                uint8_t *dstU = dst + y_size;
+                uint8_t *dstV = dstU + uv_width * uv_height;
+                for (size_t y = 0; y < uv_height; y++)
+                {
+                    memcpy(dstU + y * uv_width, srcU + y * uv_stride, uv_width);
+                    memcpy(dstV + y * uv_width, srcV + y * uv_stride, uv_width);
+                }
+            }
+            else
+            {
+                thumb->resize(y_size);
+                for (unsigned int y = 0; y < loinfo.height; y++)
+                    memcpy(thumb->data() + (size_t)y * loinfo.width,
+                           src + (size_t)y * loinfo.stride, loinfo.width);
+            }
         }
 
         std::lock_guard<std::mutex> lock(encode_mutex_);
@@ -545,23 +576,23 @@ void DngEncoder::setup_encoder(const libcamera::StreamConfiguration &cfg,
     Matrix cam_xyz = (rgb2xyz * ccm * wb).Inv();
     std::copy(std::begin(cam_xyz.m), std::end(cam_xyz.m), dng_info.CAM_XYZ);
 
-    /* ──  Thumbnail (mono 8-bit Y-plane)  ─────────────────────── */
+    /* ──  Thumbnail (colour RGB, 8-bit; falls back to mono)  ──── */
     dng_info.thumbWidth           = lo_cfg.size.width;
     dng_info.thumbHeight          = lo_cfg.size.height;
-    dng_info.thumbSamplesPerPixel = 1;
+    dng_info.thumbSamplesPerPixel = 3;
     dng_info.thumbBitsPerSample   = 8;
-    dng_info.thumbPhotometric     = PHOTOMETRIC_MINISBLACK;   /* = 1 */
+    dng_info.thumbPhotometric     = PHOTOMETRIC_RGB;          /* = 2 */
 
     /* ──  Buffer sizing  ──────────────────────────────────────── */
     const uint32_t frame  = (cfg.size.width * cfg.size.height * dng_info.bits) / 8;
-    const uint32_t thumb  = lo_cfg.stride * lo_cfg.size.height;
-    dng_info.buffer_size  = align_up(frame + thumb + 20 * 1024, ONE_MB);
+    const uint32_t thumb  = 3u * lo_cfg.size.width * lo_cfg.size.height;
+    dng_info.buffer_size  = align_up(frame + thumb + 64 * 1024, ONE_MB);
 
     /* ──  Static strings & misc  ──────────────────────────────── */
-    dng_info.make       = "Raspberry Pi";
-    dng_info.model      = "SONY IMX585-AAQJ1";
+    dng_info.make       = options_->make.empty() ? "Raspberry Pi" : options_->make;
+    dng_info.model      = options_->model.empty() ? "CinePi Camera" : options_->model;
     dng_info.software   = "Libcamera;cinepi-raw";
-    dng_info.ucm        = "CinePi";
+    dng_info.ucm        = options_->ucm.value_or("CinePi");
     dng_info.serial     = getHwId();
     dng_info.compression = COMPRESSION_NONE;
 
@@ -617,13 +648,50 @@ size_t DngEncoder::dng_save([[maybe_unused]] int                /*thread_num*/,
     write_uint16(buf, 42);              /* TIFF magic    */
     write_uint32(buf, 0);               /* IFD-0 offset (patched later) */
 
-    /* ──  1.  Thumbnail copy (mono 8-bit)  ────────────────────── */
-    /* lomem is the contiguous EncodeItem::thumb snapshot (width == stride) */
-    const uint32_t thumbOff   = buf.offset;
-    const uint32_t thumbBytes = dng_info.thumbWidth;          /* 1 byte / px */
-    for (uint32_t y = 0; y < dng_info.thumbHeight; ++y)
-        write_pod(buf, lomem + y * dng_info.thumbWidth, thumbBytes);
-    const uint32_t thumbSize = thumbBytes * dng_info.thumbHeight;
+    /* ──  1.  Thumbnail copy (RGB colour, mono fallback)  ─────── */
+    /* lomem is the contiguous EncodeItem::thumb snapshot (width == stride).
+       When it holds a full YUV420 frame (losize >= w*h*3/2) we convert it
+       to RGB888; a Y-only snapshot is written as 8-bit mono instead. */
+    const uint32_t thumbW     = dng_info.thumbWidth;
+    const uint32_t thumbH     = dng_info.thumbHeight;
+    const size_t   thumbYSize = (size_t)thumbW * thumbH;
+    const bool colorThumb = lomem && losize >= thumbYSize * 3 / 2;
+
+    const uint32_t thumbOff  = buf.offset;
+    uint16_t       thumbSpp  = colorThumb ? 3 : 1;
+    uint16_t       thumbPhot = colorThumb ? PHOTOMETRIC_RGB : PHOTOMETRIC_MINISBLACK;
+
+    if (colorThumb)
+    {
+        /* BT.601 video-range YUV420 → RGB888, one row at a time */
+        const uint8_t *yPlane = lomem;
+        const uint8_t *uPlane = lomem + thumbYSize;
+        const uint8_t *vPlane = uPlane + thumbYSize / 4;
+        std::vector<uint8_t> rgbRow((size_t)thumbW * 3);
+
+        for (uint32_t y = 0; y < thumbH; ++y)
+        {
+            const uint8_t *yRow = yPlane + (size_t)y * thumbW;
+            const uint8_t *uRow = uPlane + (size_t)(y / 2) * (thumbW / 2);
+            const uint8_t *vRow = vPlane + (size_t)(y / 2) * (thumbW / 2);
+            for (uint32_t x = 0; x < thumbW; ++x)
+            {
+                const int c = 298 * (yRow[x] - 16);
+                const int d = uRow[x / 2] - 128;
+                const int e = vRow[x / 2] - 128;
+                rgbRow[3 * x + 0] = std::clamp((c + 409 * e + 128) >> 8, 0, 255);
+                rgbRow[3 * x + 1] = std::clamp((c - 100 * d - 208 * e + 128) >> 8, 0, 255);
+                rgbRow[3 * x + 2] = std::clamp((c + 516 * d + 128) >> 8, 0, 255);
+            }
+            write_pod(buf, rgbRow.data(), rgbRow.size());
+        }
+    }
+    else
+    {
+        for (uint32_t y = 0; y < thumbH; ++y)
+            write_pod(buf, lomem + (size_t)y * thumbW, thumbW);
+    }
+    const uint32_t thumbSize = buf.offset - thumbOff;
 
     /* 2. Raw image copy (packing if 12-bit) ----------------------- */
     const uint32_t rawOff = buf.offset;
@@ -704,16 +772,18 @@ size_t DngEncoder::dng_save([[maybe_unused]] int                /*thread_num*/,
     uint16_t sampFmt = SAMPLEFORMAT_UINT;
     static const uint8_t v[4] = {1, 4, 0, 0};
 
+    uint16_t thumbBps[3] = { 8, 8, 8 };
+
     sub.addEntry(254,  TIFF_LONG , 1, &subType);
     sub.addEntry(256,  TIFF_SHORT, 1, &dng_info.thumbWidth);
     sub.addEntry(257,  TIFF_SHORT, 1, &dng_info.thumbHeight);
-    sub.addEntry(258,  TIFF_SHORT, 1, &dng_info.thumbBitsPerSample);
+    sub.addEntry(258,  TIFF_SHORT, thumbSpp, thumbBps);
     sub.addEntry(259,  TIFF_SHORT, 1, &dng_info.compression);
-    sub.addEntry(262,  TIFF_SHORT, 1, &dng_info.thumbPhotometric);
+    sub.addEntry(262,  TIFF_SHORT, 1, &thumbPhot);
     sub.addEntry(273,  TIFF_LONG , 1, &thumbOff);
     sub.addEntry(278,  TIFF_SHORT, 1, &dng_info.thumbHeight);
     sub.addEntry(279,  TIFF_LONG , 1, &thumbSize);
-    sub.addEntry(277,  TIFF_SHORT, 1, &dng_info.thumbSamplesPerPixel);
+    sub.addEntry(277,  TIFF_SHORT, 1, &thumbSpp);
     sub.addEntry(284,  TIFF_SHORT, 1, &planar);
     sub.addEntry(339,  TIFF_SHORT, 1, &sampFmt);
     sub.addEntry(0xC612, TIFF_BYTE, 4, v);
@@ -723,6 +793,106 @@ size_t DngEncoder::dng_save([[maybe_unused]] int                /*thread_num*/,
 
     sub.sortEntries(); sub.build(buf);
     const uint32_t subIFDoff = sub.baseOffset;
+
+    /* ──  5b.  Per-frame capture metadata from libcamera  ─────── */
+
+    // fallback: use CLI --framerate (same behaviour as old encoder)
+    int32_t fpsRat[2] = {
+        static_cast<int32_t>(*options_->framerate + 0.5),   // numerator
+        1000                                                      // denominator
+    };
+
+    // preferred: per-frame value from libcamera metadata
+    double fps_actual = fpsRat[0];
+    if (auto fd = metadata.get(controls::FrameDuration); fd && *fd > 0)
+    {
+        fps_actual = 1e9 / static_cast<double>(*fd);              // ns → fps
+        fpsRat[0] = static_cast<int32_t>(fps_actual + 0.5);       // numerator
+    }
+
+    /* ------------------------------------------------------------------
+    *  Choose wall-clock if the controller supplied one, otherwise
+    *  fall back to the timestamp_us that came with the buffer.
+    * ------------------------------------------------------------------ */
+    uint64_t ts_us = wallclock_ts_us_ ? wallclock_ts_us_   // µs since epoch
+                                    : timestamp_us;      // old path
+
+    struct timeval tv;
+    tv.tv_sec  = ts_us / 1'000'000;
+    tv.tv_usec = ts_us % 1'000'000;
+
+    struct tm *lt = localtime(&tv.tv_sec);
+    int fps = fpsRat[0] / fpsRat[1];
+    int frame = static_cast<int>((tv.tv_usec * fps) / 1'000'000);
+    uint8_t tc[8] = {
+        static_cast<uint8_t>(((frame     /10)<<4)|(frame     %10)),
+        static_cast<uint8_t>(((lt->tm_sec/10)<<4)|(lt->tm_sec%10)),
+        static_cast<uint8_t>(((lt->tm_min/10)<<4)|(lt->tm_min%10)),
+        static_cast<uint8_t>(((lt->tm_hour/10)<<4)|(lt->tm_hour%10)),
+        0,0,0,0
+    };
+
+    /* store time-code & date for other modules */
+    std::copy(std::begin(tc), std::end(tc), originationTimeCode.begin());
+    originationDate[0] = static_cast<uint16_t>(lt->tm_year + 1900);
+    originationDate[1] = static_cast<uint16_t>(lt->tm_mon + 1);
+    originationDate[2] = static_cast<uint16_t>(lt->tm_mday);
+
+    /* DateTimeOriginal */
+    char dateStr[20];
+    strftime(dateStr, sizeof(dateStr), "%Y:%m:%d %H:%M:%S", lt);
+
+    /* exposure / gain / white balance for this exact frame */
+    uint32_t exposure_us = 0;
+    if (auto exp = metadata.get(controls::ExposureTime); exp && *exp > 0)
+        exposure_us = static_cast<uint32_t>(*exp);
+
+    float analogue_gain = metadata.get(controls::AnalogueGain).value_or(0.f);
+    uint16_t iso = 0;
+    if (analogue_gain > 0.f)
+        iso = static_cast<uint16_t>(std::min(analogue_gain * 100.f + 0.5f, 65535.f));
+
+    std::optional<int32_t> colour_temp = metadata.get(controls::ColourTemperature);
+    std::optional<float>   lux         = metadata.get(controls::Lux);
+    std::optional<float>   sensor_temp = metadata.get(controls::SensorTemperature);
+
+    /* ──  5c.  EXIF sub-IFD (exposure, ISO, capture time)  ────── */
+    IFDBuilder exif(0, 0);
+    exif.baseOffset = buf.usedSize;
+
+    static const uint8_t exifVersion[4] = { '0', '2', '3', '0' };
+    exif.addEntry(0x9000, TIFF_UNDEFINED, 4, exifVersion);
+
+    if (exposure_us)
+    {
+        uint32_t expRat[2] = { exposure_us, 1'000'000 };
+        exif.addEntry(0x829A, TIFF_RATIONAL, 1, expRat);      /* ExposureTime */
+    }
+    if (iso)
+        exif.addEntry(0x8827, TIFF_SHORT, 1, &iso);           /* ISOSpeedRatings */
+
+    exif.addEntry(0x9003, TIFF_ASCII, 20, dateStr);           /* DateTimeOriginal */
+
+    exif.sortEntries(); exif.build(buf);
+    const uint32_t exifIFDoff = exif.baseOffset;
+
+    /* human-readable summary of the camera state for this frame */
+    std::ostringstream desc;
+    desc << "ISO " << iso;
+    if (exposure_us)
+    {
+        desc << " | 1/" << static_cast<int>(1e6 / exposure_us + 0.5) << "s";
+        if (fps_actual > 0)
+            desc << " (" << std::fixed << std::setprecision(1)
+                 << (360.0 * exposure_us * fps_actual / 1e6) << " deg)";
+    }
+    if (colour_temp)
+        desc << " | WB " << *colour_temp << "K";
+    desc << " | " << std::fixed << std::setprecision(3) << fps_actual << "fps";
+    if (lux)
+        desc << " | Lux " << std::fixed << std::setprecision(1) << *lux;
+    if (sensor_temp)
+        desc << " | Sensor " << std::fixed << std::setprecision(1) << *sensor_temp << "C";
 
     /* ──  6.  Build main IFD-0  ──────────────────────────────── */
     IFDBuilder ifd(info.width, info.height);
@@ -780,57 +950,25 @@ size_t DngEncoder::dng_save([[maybe_unused]] int                /*thread_num*/,
     ifd.addEntry(0xC614, TIFF_ASCII, ucm.size(), ucm.data());
 
     /* ▸ CinemaDNG tag 0xC764  –  FrameRate (SRATIONAL) */
-
-    // fallback: use CLI --framerate (same behaviour as old encoder)
-    int32_t fpsRat[2] = {
-        static_cast<int32_t>(*options_->framerate + 0.5),   // numerator
-        1000                                                      // denominator
-    };
-
-    // preferred: per-frame value from libcamera metadata
-    if (auto fd = metadata.get(controls::FrameDuration); fd && *fd > 0)
-    {
-        double fps = 1e9 / static_cast<double>(*fd);              // ns → fps
-        fpsRat[0] = static_cast<int32_t>(fps + 0.5);       // numerator
-    }
-
     ifd.addEntry(0xC764, TIFF_SRATIONAL, 1, fpsRat);
 
-
-    /* ------------------------------------------------------------------
-    *  Choose wall-clock if the controller supplied one, otherwise
-    *  fall back to the timestamp_us that came with the buffer.
-    * ------------------------------------------------------------------ */
-    uint64_t ts_us = wallclock_ts_us_ ? wallclock_ts_us_   // µs since epoch
-                                    : timestamp_us;      // old path
-
-    struct timeval tv;
-    tv.tv_sec  = ts_us / 1'000'000;
-    tv.tv_usec = ts_us % 1'000'000;
-
-    struct tm *lt = localtime(&tv.tv_sec);
-    int fps = fpsRat[0] / fpsRat[1];
-    int frame = static_cast<int>((tv.tv_usec * fps) / 1'000'000);
-    uint8_t tc[8] = {
-        static_cast<uint8_t>(((frame     /10)<<4)|(frame     %10)),
-        static_cast<uint8_t>(((lt->tm_sec/10)<<4)|(lt->tm_sec%10)),
-        static_cast<uint8_t>(((lt->tm_min/10)<<4)|(lt->tm_min%10)),
-        static_cast<uint8_t>(((lt->tm_hour/10)<<4)|(lt->tm_hour%10)),
-        0,0,0,0
-    };
-
-    /* store time-code & date for other modules */
-     std::copy(std::begin(tc), std::end(tc), originationTimeCode.begin());
-    originationDate[0] = static_cast<uint16_t>(lt->tm_year + 1900);
-    originationDate[1] = static_cast<uint16_t>(lt->tm_mon + 1);
-    originationDate[2] = static_cast<uint16_t>(lt->tm_mday);
-
+    /* ▸ CinemaDNG tag 0xC763  –  TimeCode (BCD) */
     ifd.addEntry(0xC763, TIFF_BYTE, 8, tc);
 
-    /* DateTimeOriginal */
-    char dateStr[20];
-    strftime(dateStr, sizeof(dateStr), "%Y:%m:%d %H:%M:%S", lt);
+    /* DateTimeOriginal (also present in the EXIF sub-IFD) */
     ifd.addEntry(0x9003, TIFF_ASCII, 20, dateStr);
+
+    /* EXIF sub-IFD pointer (exposure, ISO, capture time) */
+    ifd.addEntry(0x8769, TIFF_LONG, 1, &exifIFDoff);
+
+    /* CameraSerialNumber */
+    std::string serial = dng_info.serial + '\0';
+    if (serial.size() > 1)
+        ifd.addEntry(0xC62F, TIFF_ASCII, serial.size(), serial.data());
+
+    /* ImageDescription – human-readable camera settings summary */
+    std::string descStr = desc.str() + '\0';
+    ifd.addEntry(0x010E, TIFF_ASCII, descStr.size(), descStr.data());
 
     ifd.sortEntries(); ifd.build(buf);
 
@@ -903,16 +1041,20 @@ void DngEncoder::encodeThread(int num)
         /* ────────────────────────────────────────────────────── */
         auto start_time = std::chrono::high_resolution_clock::now();
 
+        bool have_thumb_snapshot = encode_item.thumb && !encode_item.thumb->empty();
         size_t tiff_size = dng_save(
             num,
             static_cast<const uint8_t *>(mem_buf),
             static_cast<const uint8_t *>(encode_item.mem),
             encode_item.info,
-            encode_item.thumb && !encode_item.thumb->empty()
+            have_thumb_snapshot
                 ? encode_item.thumb->data()
                 : static_cast<const uint8_t *>(encode_item.lomem),
             encode_item.loinfo,
-            encode_item.losize,
+            /* size of the thumbnail source: dng_save uses this to detect a
+               full YUV420 snapshot (colour) vs a Y-only buffer (mono) */
+            have_thumb_snapshot ? encode_item.thumb->size()
+                                : (size_t)encode_item.loinfo.width * encode_item.loinfo.height,
             encode_item.met,
             encode_item.timestamp_us,
             encode_item.index);

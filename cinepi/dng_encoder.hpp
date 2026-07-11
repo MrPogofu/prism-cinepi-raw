@@ -207,10 +207,11 @@ private:
 		void *lomem;
 		size_t losize;
 		StreamInfo loinfo;
-		// Contiguous snapshot of the lores Y plane, taken synchronously in
-		// EncodeBuffer2. The DNG thumbnail is built from this copy instead
-		// of the live lores buffer, which the display path may overwrite
-		// with preview overlays before the encode workers run.
+		// Contiguous stride-free snapshot of the lores frame (full YUV420
+		// when the source buffer holds one, otherwise Y plane only), taken
+		// synchronously in EncodeBuffer2. The DNG thumbnail is built from
+		// this copy instead of the live lores buffer, which the display path
+		// may overwrite with preview overlays before the encode workers run.
 		std::shared_ptr<std::vector<uint8_t>> thumb;
 		CompletedRequest::ControlList met;
 		int64_t timestamp_us;
