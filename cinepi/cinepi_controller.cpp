@@ -35,6 +35,7 @@ void CinePIController::sync(){
                             .get("ucm")
                             .get("mic_gain")
                             .get(CONTROL_KEY_ZOOM)
+                            .get(CONTROL_KEY_SHUTTER_ANGLE)
                             .exec();
 
     auto width = pipe_replies.get<OptionalString>(0);
@@ -163,6 +164,15 @@ void CinePIController::sync(){
     else
             redis_->set(CONTROL_KEY_ZOOM, std::to_string(options_->Zoom()));
 
+    auto shutter_angle = pipe_replies.get<OptionalString>(14);
+    if(shutter_angle){
+        shutter_angle_ = stof(*shutter_angle);
+    }else{
+        shutter_angle_ = 180.0;
+        redis_->set(CONTROL_KEY_SHUTTER_ANGLE, to_string(shutter_angle_));
+    }
+    shutter_speed_ = 1.0 / ((framerate_ * 360.0) / shutter_angle_);
+
 
     console->critical(14);
 
@@ -188,6 +198,7 @@ void CinePIController::sync(){
     // options_->height = height_;
     options_->framerate = framerate_;
     options_->gain = iso_;
+    options_->shutter.set(to_string(shutter_speed_ * 1e+6) + "us");
 
     options_->awbEn = awb_;
     if(awb_)
@@ -461,6 +472,15 @@ void CinePIController::mainThread(){
                 libcamera::Span<const long int, 2> durationRange(durationValues, 2);
                 libcamera::ControlList cl;
                 cl.set(libcamera::controls::FrameDurationLimits, durationRange);
+
+                // keep the shutter angle constant across fps changes, otherwise the
+                // previous ExposureTime gets clamped to the new frame duration
+                if(shutter_angle_ > 0.0){
+                    shutter_speed_ = 1.0 / ((framerate_ * 360.0) / shutter_angle_);
+                    uint64_t shutterTime = shutter_speed_ * 1e+6;
+                    cl.set(libcamera::controls::ExposureTime, shutterTime);
+                }
+
                 app_->SetControls(cl);
             }
         }},
