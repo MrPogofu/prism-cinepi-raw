@@ -105,6 +105,7 @@ private:
     bool raw_packed_in_ = false;   /* true if DMA already delivers packed rows */
 
     bool write12bit_{false};
+    bool write10bit_{false};
 
     /* ──  Reusable encoded-buffer pool  ───────────────────── */
     std::vector<uint8_t *> buffer_pool_;

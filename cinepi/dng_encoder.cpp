@@ -568,7 +568,20 @@ void DngEncoder::setup_encoder(const libcamera::StreamConfiguration &cfg,
     /* By default we pack 16-bit streams to 12-bit unless user said --keep16 */
     write12bit_ = (bf.bits == 16) && !options_->keep16;
 
-    if (write12bit_) {
+    /*
+     * When the sensor is running a 10-bit mode the PiSP frontend still hands
+     * us a 16-bit container with the sample left-aligned, so packing to 12
+     * bits stores two guaranteed-zero LSBs per pixel. Emit a true 10-bit DNG
+     * instead: identical image data at 1.25 B/px instead of 1.5 B/px, which
+     * is what lets 4K sustain the higher frame rates the mode allows.
+     */
+    write10bit_ = write12bit_ && options_->mode.bit_depth == 10;
+    if (write10bit_) {
+        write12bit_ = false;
+        dng_info.bits  = 10;
+        dng_info.white = (1u << 10) - 1u;
+    }
+    else if (write12bit_) {
         dng_info.bits  = 12;
         dng_info.white = (1u << 12) - 1u;
 
@@ -740,7 +753,22 @@ size_t DngEncoder::dng_save([[maybe_unused]] int                /*thread_num*/,
     /* 2. Raw image copy (packing if 12-bit) ----------------------- */
     const uint32_t rawOff = buf.offset;
 
-    if (write12bit_)          /* source 16-bit, we emit packed 12-bit */
+    if (write10bit_)          /* source 16-bit left-aligned, emit packed 10-bit */
+    {
+        const uint32_t rowPacked = (info.width * 10 + 7) / 8;
+        std::vector<uint8_t>  rowBuf(rowPacked);
+        std::vector<uint16_t> lineBuf(info.width);
+
+        for (uint32_t y = 0; y < info.height; ++y) {
+            const uint16_t *src = reinterpret_cast<const uint16_t *>(
+                                    raw + y * info.stride);
+            for (uint32_t x = 0; x < info.width; ++x)
+                lineBuf[x] = src[x] >> 6;      /* 16-bit container -> 10-bit */
+            pack_row_10bit(lineBuf.data(), rowBuf.data(), info.width);
+            write_pod(buf, rowBuf.data(), rowPacked);
+        }
+    }
+    else if (write12bit_)     /* source 16-bit, we emit packed 12-bit */
     {
         const uint32_t rowPacked = (info.width * 12 + 7) / 8;
         std::vector<uint8_t> rowBuf(rowPacked);
