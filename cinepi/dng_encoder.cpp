@@ -206,6 +206,50 @@ static inline void pack_row_12bit(const uint16_t *src,
 }
 
 
+/* ────────────────────────────────────────────────────────────── */
+/*  Helper: pack a single 16-bit row → 10-bit packed               */
+/*  DNG/TIFF BitsPerSample=10 is a continuous MSB-first bitstream: */
+/*  4 pixels occupy 5 bytes.  width must be a multiple of 4.       */
+/* ────────────────────────────────────────────────────────────── */
+static inline void pack_row_10bit(const uint16_t *src,
+                                  uint8_t       *dst,
+                                  uint32_t       width)
+{
+    for (uint32_t x = 0; x < width; x += 4)
+    {
+        uint16_t p0 = src[x], p1 = src[x + 1];
+        uint16_t p2 = src[x + 2], p3 = src[x + 3];
+        dst[0] =  p0 >> 2;                  /* p0[9:2]                       */
+        dst[1] = (p0 << 6) | (p1 >> 4);     /* p0[1:0] + p1[9:4]             */
+        dst[2] = (p1 << 4) | (p2 >> 6);     /* p1[3:0] + p2[9:6]             */
+        dst[3] = (p2 << 2) | (p3 >> 8);     /* p2[5:0] + p3[9:8]             */
+        dst[4] =  p3;                       /* p3[7:0]                       */
+        dst += 5;
+    }
+}
+
+/* ────────────────────────────────────────────────────────────── */
+/*  Helper: MIPI CSI-2 RAW10 row → DNG 10-bit packed row.          */
+/*  CSI-2 groups 4 px in 5 bytes as four MSB bytes followed by a   */
+/*  single byte holding the four 2-bit LSB fields, p0 in bits[1:0].*/
+/*  That is NOT the DNG bit order, so it has to be repacked.       */
+/* ────────────────────────────────────────────────────────────── */
+static inline void unpack_row_csi2p10(const uint8_t *src,
+                                      uint16_t      *dst,
+                                      uint32_t       width)
+{
+    for (uint32_t x = 0; x < width; x += 4)
+    {
+        const uint8_t lsb = src[4];
+        dst[x + 0] = (uint16_t)(src[0] << 2) | ( lsb       & 0x3);
+        dst[x + 1] = (uint16_t)(src[1] << 2) | ((lsb >> 2) & 0x3);
+        dst[x + 2] = (uint16_t)(src[2] << 2) | ((lsb >> 4) & 0x3);
+        dst[x + 3] = (uint16_t)(src[3] << 2) | ((lsb >> 6) & 0x3);
+        src += 5;
+    }
+}
+
+
 struct Matrix
 {
 Matrix(float m0, float m1, float m2,
@@ -728,9 +772,35 @@ size_t DngEncoder::dng_save([[maybe_unused]] int                /*thread_num*/,
             write_pod(buf, rowBuf.data(), rowPacked);
         }
     }
+    else if (dng_info.bits == 10)
+    {
+        /*
+         * DNG BitsPerSample=10 is a continuous MSB-first bitstream (4 px /
+         * 5 B).  Neither an unpacked 16-bit source nor a MIPI CSI-2 RAW10
+         * source already has that layout, so both have to be repacked --
+         * a verbatim copy here produced a diagonally-sheared image.
+         */
+        const bool srcPacked = bayer_formats.find(info.pixel_format)->second.packed;
+        const uint32_t rowPacked = (info.width * 10 + 7) / 8;   /* 1.25 B / px */
+        std::vector<uint8_t>  rowBuf(rowPacked);
+        std::vector<uint16_t> lineBuf(srcPacked ? info.width : 0);
+
+        for (uint32_t y = 0; y < info.height; ++y)
+        {
+            const uint16_t *src;
+            if (srcPacked) {
+                unpack_row_csi2p10(raw + y * info.stride, lineBuf.data(), info.width);
+                src = lineBuf.data();
+            } else {
+                src = reinterpret_cast<const uint16_t *>(raw + y * info.stride);
+            }
+            pack_row_10bit(src, rowBuf.data(), info.width);
+            write_pod(buf, rowBuf.data(), rowPacked);
+        }
+    }
     else
     {
-        /* 10-, 14- or 16-bit → copy verbatim, one active row each */
+        /* 14- or 16-bit → copy verbatim, one active row each */
         const uint32_t rowBytes = (info.width * dng_info.bits + 7) / 8;
         for (uint32_t y = 0; y < info.height; ++y)
             write_pod(buf, raw + y * info.stride, rowBytes);
