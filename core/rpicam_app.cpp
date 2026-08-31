@@ -85,6 +85,15 @@ static libcamera::PixelFormat mode_to_pixel_format(Mode const &mode)
 		{ Mode(0, 0, 10, true), libcamera::formats::SBGGR10_CSI2P },
 		{ Mode(0, 0, 12, false), libcamera::formats::SBGGR12 },
 		{ Mode(0, 0, 12, true), libcamera::formats::SBGGR12_CSI2P },
+		/*
+		 * 16-bit (IMX585 ClearHDR). There is no CSI2-packed 16-bit format, so
+		 * both packed and unpacked map to plain SBGGR16. Falling through to the
+		 * SBGGR12_CSI2P default instead leaves the format CSI2-packed, which the
+		 * PiSP frontend rewrites to RGGB_PISP_COMP1 - a compressed one-byte-per-
+		 * pixel stream that the DNG writer would emit as linear 16-bit noise.
+		 */
+		{ Mode(0, 0, 16, false), libcamera::formats::SBGGR16 },
+		{ Mode(0, 0, 16, true), libcamera::formats::SBGGR16 },
 	};
 
 	auto it = std::find_if(table.begin(), table.end(), [&mode] (auto &m) { return mode.bit_depth == m.first.bit_depth && mode.packed == m.first.packed; });
