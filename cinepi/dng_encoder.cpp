@@ -565,8 +565,16 @@ void DngEncoder::setup_encoder(const libcamera::StreamConfiguration &cfg,
     dng_info.black_level_repeat_dim[0] = 2;
     dng_info.black_level_repeat_dim[1] = 2;
 
-    /* By default we pack 16-bit streams to 12-bit unless user said --keep16 */
-    write12bit_ = (bf.bits == 16) && !options_->keep16;
+    /*
+     * By default we pack 16-bit containers down to 12-bit unless the user asked
+     * for --keep16. A genuine 16-bit ClearHDR mode is the exception: its samples
+     * span the whole container, so down-packing would discard exactly the extra
+     * dynamic range the mode exists to capture. mode.bit_depth is 0 when --mode
+     * was not supplied, so fall back to the HDR flag in that case.
+     */
+    const bool sensor_16bit = options_->mode.bit_depth == 16 ||
+                             (options_->mode.bit_depth == 0 && options_->hdr == "sensor");
+    write12bit_ = (bf.bits == 16) && !options_->keep16 && !sensor_16bit;
 
     /*
      * When the sensor is running a 10-bit mode the PiSP frontend still hands
