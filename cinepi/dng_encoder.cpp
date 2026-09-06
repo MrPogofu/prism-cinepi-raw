@@ -1064,7 +1064,14 @@ size_t DngEncoder::dng_save([[maybe_unused]] int                /*thread_num*/,
         constexpr double Knee1 = 500.0, Knee2 = 11500.0;   /* linear, black-relative */
         constexpr double Slope1 = 64.0, Slope2 = 16.0;     /* expansion factors      */
         const double codeKnee2 = Knee1 + (Knee2 - Knee1) / Slope1;   /* 671.875 */
-        const double blk = dng_info.black_levels[0];
+        /*
+         * Use the 12-bit per-channel black computed above, not
+         * dng_info.black_levels[], which is still in the 16-bit container
+         * domain at this point. The table is shared by all four CFA
+         * channels, and the sensor companded against a single internal
+         * black, so one value is the right thing to key off.
+         */
+        const double blk = black[0];
 
         linTable.resize(1u << dng_info.bits);
         for (size_t c = 0; c < linTable.size(); ++c)
