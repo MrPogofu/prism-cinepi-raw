@@ -583,6 +583,17 @@ void DngEncoder::setup_encoder(const libcamera::StreamConfiguration &cfg,
      * instead: identical image data at 1.25 B/px instead of 1.5 B/px, which
      * is what lets 4K sustain the higher frame rates the mode allows.
      */
+    /*
+     * The imx585 12-bit ClearHDR mode is CCMP: the sensor packs its wide
+     * combined signal into 12 bits through a piecewise-linear gradation
+     * compression curve, so the stored code is NOT proportional to light.
+     * Everything downstream assumes linear, so white balance lands on
+     * companded values and the picture comes out heavily magenta. The DNG
+     * answer is a LinearizationTable, written below.
+     */
+    ccmp_linearize_ = write12bit_ && options_->hdr == "sensor" &&
+                      options_->mode.bit_depth == 12 && options_->sensor_model == "imx585";
+
     write10bit_ = write12bit_ && options_->mode.bit_depth == 10;
     if (write10bit_) {
         write12bit_ = false;
@@ -1026,11 +1037,55 @@ size_t DngEncoder::dng_save([[maybe_unused]] int                /*thread_num*/,
     ifd.addEntry(0xC612, TIFF_BYTE, 4, v);
     ifd.addEntry(0xC613, TIFF_BYTE, 4, v);
 
+    /*
+     * ClearHDR CCMP gradation compression (imx585 AppNote §4.3). The sensor
+     * applies this to the black-subtracted signal, so the knees below are in
+     * black-relative units and the curve is the identity underneath the first
+     * one - which is why the black level itself needs no rescaling here.
+     *
+     *   signal <  500          : stored 1:1
+     *   500  .. 11500          : stored at 1/64   (ACMP1)
+     *   11500 and above        : stored at 1/16   (ACMP2)
+     *
+     * Those come from the driver's ClearHDR register block and the defaults of
+     * the hdr_gradient_compression_thresh / _ratio controls, and were confirmed
+     * on this rig by an exposure sweep: the measured slope breaks land at code
+     * black+500 and black+672, matching exactly.
+     *
+     * DNG applies LinearizationTable before BlackLevel/WhiteLevel, so the table
+     * carries the black pedestal through and WhiteLevel becomes the linearised
+     * maximum rather than 4095.
+     */
+    std::vector<uint16_t> linTable;
+    uint16_t white16 = static_cast<uint16_t>(dng_info.white);
+
+    if (ccmp_linearize_)
+    {
+        constexpr double Knee1 = 500.0, Knee2 = 11500.0;   /* linear, black-relative */
+        constexpr double Slope1 = 64.0, Slope2 = 16.0;     /* expansion factors      */
+        const double codeKnee2 = Knee1 + (Knee2 - Knee1) / Slope1;   /* 671.875 */
+        const double blk = dng_info.black_levels[0];
+
+        linTable.resize(1u << dng_info.bits);
+        for (size_t c = 0; c < linTable.size(); ++c)
+        {
+            const double v = static_cast<double>(c) - blk;
+            double lin;
+            if (v < Knee1)            lin = v;
+            else if (v < codeKnee2)   lin = Knee1 + (v - Knee1) * Slope1;
+            else                      lin = Knee2 + (v - codeKnee2) * Slope2;
+
+            linTable[c] = static_cast<uint16_t>(std::clamp(blk + lin, 0.0, 65535.0));
+        }
+
+        ifd.addEntry(0xC618, TIFF_SHORT, linTable.size(), linTable.data());
+        white16 = linTable.back();
+    }
+
     /* black / white */
     int32_t blackRat[8];
     for (int i = 0; i < 4; ++i) { blackRat[2 * i] = black[i]; blackRat[2 * i + 1] = 1; }
     ifd.addEntry(0xC61A, TIFF_RATIONAL, 4, blackRat);
-    uint16_t white16 = static_cast<uint16_t>(dng_info.white);
     ifd.addEntry(0xC61D, TIFF_SHORT, 1, &white16);
 
     /* colour matrices */

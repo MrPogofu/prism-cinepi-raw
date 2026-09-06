@@ -106,6 +106,8 @@ private:
 
     bool write12bit_{false};
     bool write10bit_{false};
+    /* imx585 ClearHDR CCMP emits companded codes; needs a DNG LinearizationTable */
+    bool ccmp_linearize_{false};
 
     /* ──  Reusable encoded-buffer pool  ───────────────────── */
     std::vector<uint8_t *> buffer_pool_;

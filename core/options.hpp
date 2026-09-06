@@ -290,6 +290,9 @@ struct Options
 	std::string metadata;
 	std::string metadata_format;
 	std::string hdr;
+	// libcamera model of the selected camera (e.g. "imx585"), filled in by
+	// Parse() once the camera manager has enumerated. Not a CLI option.
+	std::string sensor_model;
 	TimeVal<std::chrono::microseconds> flicker_period;
 	bool no_raw;
 

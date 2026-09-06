@@ -257,6 +257,7 @@ bool Options::Parse(int argc, char *argv[])
 	if (camera < cameras.size())
 	{
 		const std::string cam_id = *cameras[camera]->properties().get(libcamera::properties::Model);
+		sensor_model = cam_id;
 		if ((hdr == "sensor" || hdr == "auto") && (cam_id == "imx708" || cam_id == "imx585"))
 		{
 			// Turn on sensor HDR.  Reset the camera manager if we have switched the value of the control.
