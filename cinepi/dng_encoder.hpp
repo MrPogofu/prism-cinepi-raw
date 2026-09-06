@@ -108,6 +108,8 @@ private:
     bool write10bit_{false};
     /* imx585 ClearHDR CCMP emits companded codes; needs a DNG LinearizationTable */
     bool ccmp_linearize_{false};
+    /* default rendering gain that lines a linearised clip up with the preview */
+    double baseline_exposure_stops_{0.0};
 
     /* ──  Reusable encoded-buffer pool  ───────────────────── */
     std::vector<uint8_t *> buffer_pool_;

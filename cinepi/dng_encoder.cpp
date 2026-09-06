@@ -17,6 +17,7 @@
  
  #include <sstream>                 
 #include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <regex>
 #include <utility>
@@ -1103,6 +1104,23 @@ size_t DngEncoder::dng_save([[maybe_unused]] int                /*thread_num*/,
                           "{}/{} exceed what a 16-bit table can hold; highlight "
                           "gradation is being lost",
                           options_->ccmp_knee[0], options_->ccmp_knee[1]);
+
+        /*
+         * Linearising moves the white point from 4095 up to the top of the
+         * companded range, roughly 16x. A converter normalising against that
+         * would open the clip about four stops darker than the on-camera
+         * preview, which normalises against 4095 - so the monitor would no
+         * longer represent the exposure being recorded. BaselineExposure is
+         * the DNG tag for exactly this: it carries the default rendering gain
+         * without touching the data, so the file opens at the brightness the
+         * preview showed and still holds the full highlight range above it.
+         *
+         * Below the first knee the stored code IS the linear value, which is
+         * where a normally exposed image sits, so this single offset lines the
+         * two up over the part of the range that matters.
+         */
+        baseline_exposure_stops_ =
+            std::log2((static_cast<double>(white16) - blk) / (4095.0 - blk));
     }
 
     /* black / white */
@@ -1118,6 +1136,10 @@ size_t DngEncoder::dng_save([[maybe_unused]] int                /*thread_num*/,
     ifd.addEntry(0xC65A, TIFF_SHORT, 1, &illum);
     ifd.addEntry(0xC65B, TIFF_SHORT, 1, &illum);
     ifd.addEntry(0xC628, TIFF_RATIONAL, 3, neutral);     /* AsShotNeutral */
+
+    int32_t baseExp[2] = { (int32_t)std::lround(baseline_exposure_stops_ * 1000.0), 1000 };
+    if (baseExp[0] != 0)
+        ifd.addEntry(0xC62A, TIFF_SRATIONAL, 1, baseExp);  /* BaselineExposure */
 
     /* CFA pattern */
     ifd.addEntry(0xC619, TIFF_SHORT, 2, dng_info.black_level_repeat_dim);
