@@ -163,23 +163,36 @@ static bool set_subdev_hdr_ctrl(int en)
  * linearisation stage, so the preview came out heavily magenta and only 29%
  * of the code range was ever used.
  *
- * Moving the first knee out to 2000 keeps a normally exposed image in the
- * linear part of the curve, and pushing the second to 50000 buys the total
- * range back through the 1/64 segment. Measured on the PR-585R, same scene,
- * A/B against the defaults: preview R/G 1.52 -> 0.99 and B/G 1.72 -> 1.08
- * (1.00 is neutral), code p99 1183 -> 2994. Highlight clipping goes from
- * 0.001% to 0.18%, which is what a normally exposed frame with speculars
- * looks like - the old figure was an artefact of crushing the picture into
- * the bottom third of the range.
+ * Moving the first knee out keeps a normally exposed image on the linear
+ * part of the curve, where the stored code IS the linear value, so the ISP
+ * gets white balance right for free. 2920 is the largest first knee
+ * available, for the reason below.
  *
- * Ceiling on the second knee: the DNG LinearizationTable stores 16-bit
- * values, so the linearised white point has to stay under 65535 or the top
- * of the curve clamps and highlight gradation is lost. With the first knee
- * at 2000 the linearised maximum works out at 0.75 * knee2 + 30820 + black,
- * which puts the limit at roughly 46000. Raise the first knee or lower the
- * second, never both upward, without re-checking that sum.
+ * Measured on the PR-585R, same scene, A/B interleaved to cancel daylight
+ * drift, against the driver defaults: preview R/G 1.52 -> 0.92 and B/G
+ * 1.72 -> 1.02, where 1.00 is neutral. Over the brightest 15% of the frame,
+ * which is where the old curve fell apart worst, R/G 1.25 -> 1.05 and B/G
+ * 1.23 -> 1.02. Code p99 goes 1183 -> 3860, so the picture uses most of the
+ * range rather than the bottom third.
+ *
+ * Verified against a same-scene SDR reference: linearising through this
+ * curve gives a per-channel HDR/SDR spread of R/G 1.032 and B/G 1.002, so
+ * one curve fits all three channels, which is what says the shape is right.
+ *
+ * The cost is highlight headroom - clipping goes 0.14% -> 0.67% at a given
+ * exposure, roughly half a stop. That is the right way round: an accurate
+ * preview lets the operator see clipping and expose for it, whereas a
+ * preview that lies cannot be used to protect anything.
+ *
+ * Ceiling on the first knee: the DNG LinearizationTable stores 16-bit
+ * values, so the linearised white point must stay under 65535 or the top of
+ * the curve clamps and highlight gradation is silently lost. The second
+ * knee here sits beyond what 12 bits can reach, so the curve is effectively
+ * two segments and the linearised maximum is knee1 + (3895 - knee1) * 64 +
+ * black. That reaches 65520 at knee1 = 2920 and overflows above it.
+ * Re-check that sum before moving either knee.
  */
-static constexpr uint32_t CcmpKnees[2] = { 2000, 46000 };
+static constexpr uint32_t CcmpKnees[2] = { 2920, 66000 };
 
 static void set_subdev_clearhdr_thresholds()
 {
