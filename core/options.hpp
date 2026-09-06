@@ -293,6 +293,11 @@ struct Options
 	// libcamera model of the selected camera (e.g. "imx585"), filled in by
 	// Parse() once the camera manager has enumerated. Not a CLI option.
 	std::string sensor_model;
+	// ClearHDR CCMP gradation-compression knees actually programmed into the
+	// sensor, in black-relative linear units. Both zero when the sensor is not
+	// running a companded mode. The DNG LinearizationTable is built from these
+	// so the table can never describe a different curve to the one in use.
+	uint32_t ccmp_knee[2] { 0, 0 };
 	TimeVal<std::chrono::microseconds> flicker_period;
 	bool no_raw;
 

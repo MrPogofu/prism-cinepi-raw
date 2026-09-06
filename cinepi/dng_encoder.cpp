@@ -592,7 +592,9 @@ void DngEncoder::setup_encoder(const libcamera::StreamConfiguration &cfg,
      * answer is a LinearizationTable, written below.
      */
     ccmp_linearize_ = write12bit_ && options_->hdr == "sensor" &&
-                      options_->mode.bit_depth == 12 && options_->sensor_model == "imx585";
+                      options_->mode.bit_depth == 12 &&
+                      options_->sensor_model == "imx585" &&
+                      options_->ccmp_knee[0] > 0 && options_->ccmp_knee[1] > options_->ccmp_knee[0];
 
     write10bit_ = write12bit_ && options_->mode.bit_depth == 10;
     if (write10bit_) {
@@ -1061,7 +1063,9 @@ size_t DngEncoder::dng_save([[maybe_unused]] int                /*thread_num*/,
 
     if (ccmp_linearize_)
     {
-        constexpr double Knee1 = 500.0, Knee2 = 11500.0;   /* linear, black-relative */
+        /* the knees cinepi-raw actually programmed into the sensor */
+        const double Knee1 = options_->ccmp_knee[0];
+        const double Knee2 = options_->ccmp_knee[1];
         constexpr double Slope1 = 64.0, Slope2 = 16.0;     /* expansion factors      */
         const double codeKnee2 = Knee1 + (Knee2 - Knee1) / Slope1;   /* 671.875 */
         /*

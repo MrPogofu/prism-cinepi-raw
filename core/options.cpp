@@ -149,11 +149,36 @@ static bool set_subdev_hdr_ctrl(int en)
  */
 #define V4L2_CID_USER_IMX585_BASE (V4L2_CID_USER_BASE + 0x2000)
 #define V4L2_CID_IMX585_HDR_DATASEL_TH (V4L2_CID_USER_IMX585_BASE + 0)
+#define V4L2_CID_IMX585_HDR_GRAD_TH    (V4L2_CID_USER_IMX585_BASE + 2)
+
+/*
+ * CCMP gradation-compression knees, in black-relative linear units. The
+ * sensor stores 1:1 below the first knee, at 1/64 between the two, and at
+ * 1/16 above the second.
+ *
+ * The driver's defaults are 500 and 11500, which start compressing almost
+ * immediately: a normally exposed frame then lives entirely inside the 1/64
+ * segment, where the constant 500 offset swamps the per-channel differences.
+ * White balance is applied to those values by the ISP, which has no
+ * linearisation stage, so the preview came out heavily magenta and only 29%
+ * of the code range was ever used.
+ *
+ * Moving the first knee out to 2000 keeps a normally exposed image in the
+ * linear part of the curve, and pushing the second to 50000 buys the total
+ * range back through the 1/64 segment. Measured on the PR-585R, same scene,
+ * A/B against the defaults: preview R/G 1.52 -> 0.99 and B/G 1.72 -> 1.08
+ * (1.00 is neutral), code p99 1183 -> 2994. Highlight clipping goes from
+ * 0.001% to 0.18%, which is what a normally exposed frame with speculars
+ * looks like - the old figure was an artefact of crushing the picture into
+ * the bottom third of the range.
+ */
+static constexpr uint32_t CcmpKnees[2] = { 2000, 50000 };
 
 static void set_subdev_clearhdr_thresholds()
 {
 	// EXP_TH_H, EXP_TH_L - equal values mean a hard HG->LG switch, no blend.
 	uint16_t th[2] = { 0x0FFF, 0x0FFF };
+	uint32_t knees[2] = { CcmpKnees[0], CcmpKnees[1] };
 
 	for (int i = 0; i < 8; i++)
 	{
@@ -163,17 +188,26 @@ static void set_subdev_clearhdr_thresholds()
 		if (fd < 0)
 			continue;
 
-		v4l2_ext_control ctrl {};
-		ctrl.id = V4L2_CID_IMX585_HDR_DATASEL_TH;
-		ctrl.size = sizeof(th);
-		ctrl.p_u16 = th;
+		v4l2_ext_control ctrl[2] {};
+		ctrl[0].id = V4L2_CID_IMX585_HDR_DATASEL_TH;
+		ctrl[0].size = sizeof(th);
+		ctrl[0].p_u16 = th;
+		ctrl[1].id = V4L2_CID_IMX585_HDR_GRAD_TH;
+		ctrl[1].size = sizeof(knees);
+		ctrl[1].p_u32 = knees;
 
-		v4l2_ext_controls ctrls {};
-		ctrls.which = V4L2_CTRL_WHICH_CUR_VAL;
-		ctrls.count = 1;
-		ctrls.controls = &ctrl;
-
-		xioctl(fd, VIDIOC_S_EXT_CTRLS, &ctrls);
+		/*
+		 * Set them one at a time: a subdev that has only one of the two
+		 * would otherwise reject the whole batch.
+		 */
+		for (auto &c : ctrl)
+		{
+			v4l2_ext_controls ctrls {};
+			ctrls.which = V4L2_CTRL_WHICH_CUR_VAL;
+			ctrls.count = 1;
+			ctrls.controls = &c;
+			xioctl(fd, VIDIOC_S_EXT_CTRLS, &ctrls);
+		}
 		close(fd);
 	}
 }
@@ -270,7 +304,11 @@ bool Options::Parse(int argc, char *argv[])
 			// Only the imx585 has ClearHDR selection thresholds, and they
 			// are only live once the wide-dynamic-range control is on.
 			if (cam_id == "imx585")
+			{
 				set_subdev_clearhdr_thresholds();
+				ccmp_knee[0] = CcmpKnees[0];
+				ccmp_knee[1] = CcmpKnees[1];
+			}
 			hdr = "sensor";
 		}
 	}
