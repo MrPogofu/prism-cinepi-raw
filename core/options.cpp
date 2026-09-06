@@ -171,8 +171,15 @@ static bool set_subdev_hdr_ctrl(int en)
  * 0.001% to 0.18%, which is what a normally exposed frame with speculars
  * looks like - the old figure was an artefact of crushing the picture into
  * the bottom third of the range.
+ *
+ * Ceiling on the second knee: the DNG LinearizationTable stores 16-bit
+ * values, so the linearised white point has to stay under 65535 or the top
+ * of the curve clamps and highlight gradation is lost. With the first knee
+ * at 2000 the linearised maximum works out at 0.75 * knee2 + 30820 + black,
+ * which puts the limit at roughly 46000. Raise the first knee or lower the
+ * second, never both upward, without re-checking that sum.
  */
-static constexpr uint32_t CcmpKnees[2] = { 2000, 50000 };
+static constexpr uint32_t CcmpKnees[2] = { 2000, 46000 };
 
 static void set_subdev_clearhdr_thresholds()
 {

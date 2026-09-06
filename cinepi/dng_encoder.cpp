@@ -1091,6 +1091,18 @@ size_t DngEncoder::dng_save([[maybe_unused]] int                /*thread_num*/,
 
         ifd.addEntry(0xC618, TIFF_SHORT, linTable.size(), linTable.data());
         white16 = linTable.back();
+
+        /*
+         * The table is 16-bit, so a curve whose linearised white point runs
+         * past 65535 loses the top of its highlight range to the clamp above.
+         * That is a knee-configuration problem, not a runtime one - say so
+         * rather than quietly flattening highlights.
+         */
+        if (white16 == 65535)
+            console->warn("ClearHDR linearisation clamped at 65535 - CCMP knees "
+                          "{}/{} exceed what a 16-bit table can hold; highlight "
+                          "gradation is being lost",
+                          options_->ccmp_knee[0], options_->ccmp_knee[1]);
     }
 
     /* black / white */
