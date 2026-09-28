@@ -101,6 +101,45 @@ class CinePIController : public CinePIState
         bool folderOpen;
         bool cameraRunning;
 
+        /* End the take from this side (buffer full, disk write failed,
+         * shutdown). Writes is_recording=0 the way cinemate does, so the
+         * control handler raises the normal stop edge and the usual stop
+         * path (audio, clip number, folder) runs on the next frame, and
+         * cinemate's own state follows. The reason is left in rec_error
+         * for cinemate to show. */
+        void abortRecording(const std::string &reason)
+        {
+            console->error("Stopping the take: {}", reason);
+            try {
+                redis_->set("rec_error", reason);
+                redis_->publish("cp_controls", "rec_error");
+                redis_->set("is_recording", "0");
+                redis_->publish("cp_controls", "is_recording");
+            } catch (const std::exception &e) {
+                console->error("abortRecording(): Redis unavailable: {}", e.what());
+                trigger_ = -1;
+            }
+        }
+
+        /* Stop immediately without waiting for the Redis round trip; for
+         * shutdown, where there is no next frame. Returns -1 if a take was
+         * running (same meaning as triggerRec()), else 0. */
+        int forceStop()
+        {
+            if (!is_recording_ && !folderOpen)
+                return 0;
+            setRecording(false);
+            is_recording_  = false;
+            baseline_flag_ = 0;
+            clip_number_++;
+            folderOpen     = false;
+            try {
+                redis_->set("is_recording", "0");
+                redis_->publish("cp_controls", "is_recording");
+            } catch (...) {}
+            return -1;
+        }
+
         bool configChanged(){
             bool c = cameraInit_;
             cameraInit_ = false;

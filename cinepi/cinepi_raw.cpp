@@ -5,7 +5,12 @@
  * cinepi_raw.cpp - cinepi raw dng recording app.
  */
 
+#include <atomic>
 #include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 #include "cinepi_sound.hpp"
 #include "cinepi_controller.hpp"
@@ -25,7 +30,13 @@ using namespace std::placeholders;
 
 libcamera::ControlList emptyMetadata;
 
-static bool wasRecording = false;
+// Set by SIGINT/SIGTERM; the event loop saves the take and exits.
+static std::atomic<bool> g_stop_requested{false};
+
+static void request_stop(int)
+{
+	g_stop_requested.store(true);
+}
 
 // The main even loop for the application.
 static void event_loop(CinePIRecorder &app, CinePIController &controller, CinePISound &sound)
@@ -50,6 +61,22 @@ static void event_loop(CinePIRecorder &app, CinePIController &controller, CinePI
 	if (cameras.size() == 0)
     	throw std::runtime_error("no cameras available");
 	app.GetOptions()->model = app.CameraModel();
+
+	// True once this side has stopped the current take (buffer full, write
+	// error) and is waiting for the stop edge to come back through Redis.
+	bool takeAborted = false;
+
+	// Everything that has to happen when a take ends, however it ends.
+	auto end_take = [&]() {
+		controller.folderOpen = false;
+		takeAborted = false;
+		DngEncoder *enc = app.GetEncoder();
+		sound.record_stop(enc->timestamps,
+		                  { enc->nominalFpsNum(), enc->nominalFpsDen() },
+		                  enc->timecodeStartFrames(), enc->timecodeBase(),
+		                  enc->originationDate, controller.audioSyncOffsetMs(),
+		                  controller.audioNoiseReductionDb());
+	};
 
 	for (unsigned int count = 0; ; count++)
 	{
@@ -124,8 +151,29 @@ static void event_loop(CinePIRecorder &app, CinePIController &controller, CinePI
 
 		//controller.setShutterAngle(180.0);
 
-		if (msg.type == RPiCamApp::MsgType::Quit)
-			return;
+		if (msg.type == RPiCamApp::MsgType::Quit || g_stop_requested.load())
+		{
+			// Power button, reboot, service stop or a mode change. Whatever
+			// is still in RAM belongs to a take the operator has already
+			// shot, so finish it properly before going: end the take, let
+			// the encoders and disk writers empty their queues, and wait for
+			// the audio to be conformed. systemd's stop timeout is the
+			// backstop if something hangs.
+			console->info("Stop requested: saving the take in progress before exiting");
+			if (controller.forceStop() < 0)
+				end_take();
+			app.StopCamera();
+			app.StopEncoder();
+			sound.drain(std::chrono::seconds(60));
+			console->info("Everything saved; exiting");
+			// Skip the remaining destructors: the controller's joins a
+			// Redis subscriber that blocks until the next message, which
+			// could hold shutdown up until systemd kills us anyway. All
+			// footage is on disk by now.
+			spdlog::shutdown();
+			std::fflush(nullptr);
+			std::_Exit(0);
+		}
 
 		if (msg.type == RPiCamApp::MsgType::Timeout)
 		{
@@ -152,43 +200,38 @@ static void event_loop(CinePIRecorder &app, CinePIController &controller, CinePI
 			auto fps = controller.nominalFrameRate();
 			app.GetEncoder()->setNominalFrameRate(fps.first, fps.second);
 			console->info("Take frame rate {}/{}", fps.first, fps.second);
+            takeAborted = false;
             sound.record_start();
         }
         else if (trigger < 0) {                  // recording stopped
-			controller.folderOpen = false;
-			DngEncoder *enc = app.GetEncoder();
-            sound.record_stop(enc->timestamps,
-                              { enc->nominalFpsNum(), enc->nominalFpsDen() },
-                              enc->timecodeStartFrames(), enc->timecodeBase(),
-                              enc->originationDate, controller.audioSyncOffsetMs(),
-                              controller.audioNoiseReductionDb());
+			end_take();
         }
 
 		// send frame to dng encoder and save to disk
 		bool nowRecording = controller.isRecording();
-		bool justStarted  = nowRecording && !wasRecording;
 
-		if (nowRecording && controller.folderOpen)
+		if (nowRecording && controller.folderOpen && !takeAborted)
 		{
-			if (app.GetEncoder()->buffer_full())
+			DngEncoder *enc = app.GetEncoder();
+			if (int err = enc->writeError())
 			{
-				if (justStarted)
-				{
-					// first frame after you hit Record: clear and go on
-					app.GetEncoder()->clearPool();
-					console->warn("RAM pool was full at start — cleared and continuing");
-				}
-				else
-				{
-					controller.setRecording(false);
-					console->warn("RAM pool exhausted — recording stopped");
-				}
+				takeAborted = true;
+				controller.abortRecording(std::string("disk write failed: ") + strerror(err));
 			}
-			app.EncodeBuffer(completed_request, app.RawStream(), app.LoresStream());
+			else if (enc->buffer_full())
+			{
+				// The disk can't keep up and RAM is spent. Stop cleanly
+				// rather than drop frames. This used to clear the pool if it
+				// happened on a take's first frame, which threw away the
+				// unwritten end of the previous take.
+				takeAborted = true;
+				controller.abortRecording("RAM buffer full");
+			}
+			else
+			{
+				app.EncodeBuffer(completed_request, app.RawStream(), app.LoresStream());
+			}
 		}
-
-		// update for next iteration
-		wasRecording = nowRecording;
 
 		// blend CineMate preview overlays (focus peaking, meters, grids)
 		// into the display frame. Runs after EncodeBuffer so recorded DNGs
@@ -214,6 +257,9 @@ int main(int argc, char *argv[])
 
 		if (options->Parse(argc, argv))
 		{
+			std::signal(SIGINT, request_stop);
+			std::signal(SIGTERM, request_stop);
+
 			options->mediaDest = "/media/RAW";
 			options->rawCrop[0] = 0;
 			options->rawCrop[1] = 0;

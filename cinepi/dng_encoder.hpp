@@ -39,7 +39,12 @@ public:
 		originationDate.fill(0);
 		tc_start_frames_ = -1;
 		index_ = 0;
+		write_errno_.store(0, std::memory_order_release);
 	}
+
+	/* errno of the first failed DNG write since the take started (disk
+	 * full, drive gone, ...), or 0. The event loop stops the take on it. */
+	int writeError() const { return write_errno_.load(std::memory_order_acquire); }
 
 	/* Frame rate the take is meant to play back at (e.g. 24/1 or
 	 * 24000/1001). Written as the CinemaDNG FrameRate and used as the
@@ -97,6 +102,10 @@ public:
     bool buffer_full()           // inline definition
     {
         std::lock_guard<std::mutex> lk(ram_mtx_);
+        // The pool is sized when the encoder is configured for a take;
+        // until then there is nothing to be full.
+        if (!encoder_initialized_ || max_ram_buffers_ == 0)
+            return false;
         return ram_buffers_ + 2 >= max_ram_buffers_;
     }
 
@@ -123,7 +132,9 @@ private:
 
     /* ──  NEW: in-RAM buffer accounting  ─────────────────────── */
     std::atomic<size_t>   ram_buffers_{0};   /* # TIFF blocks living in RAM   */
-    size_t                max_ram_buffers_;  /* hard cap calculated at setup  */
+    size_t                max_ram_buffers_{0}; /* hard cap calculated at setup */
+    std::atomic<int>      write_errno_{0};
+    void reportWriteError(const std::string &filename, int err);
     std::mutex            ram_mtx_;
     std::condition_variable ram_cv_;
 

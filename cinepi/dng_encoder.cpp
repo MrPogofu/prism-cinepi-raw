@@ -374,19 +374,27 @@ DngEncoder::~DngEncoder()
 
 void DngEncoder::stopThreads()
 {
-    bool encode_was_running = !stop_encode_.exchange(true, std::memory_order_acq_rel);
-    bool disk_was_running   = !stop_disk_.exchange(true, std::memory_order_acq_rel);
-
-    if (encode_was_running)
+    // Encoders first: they drain their queue into the disk queue, so the
+    // disk writers must keep running until the last encoded frame is in.
+    // Stopping both at once let a writer exit on an empty disk queue while
+    // an encoder was still finishing a frame, which was then never written.
+    if (!stop_encode_.exchange(true, std::memory_order_acq_rel))
         encode_cond_var_.notify_all();
-    if (disk_was_running)
-        disk_cond_var_.notify_all();
 
     for (auto &thread : encode_threads_)
     {
         if (thread.joinable())
             thread.join();
     }
+
+    {
+        // Set under the lock so a writer can't miss the wake-up between
+        // checking its predicate and going to sleep.
+        std::lock_guard<std::mutex> lock(disk_mutex_);
+        stop_disk_.store(true, std::memory_order_release);
+    }
+    disk_cond_var_.notify_all();
+
     for (auto &thread : disk_threads_)
     {
         if (thread.joinable())
@@ -1330,7 +1338,7 @@ void DngEncoder::encodeThread(int num)
 
         auto end_time = std::chrono::high_resolution_clock::now();
         auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time).count();
-        console->info("Thread[{}] {} Time taken for the encode: {} ms, disk queue:{}  Size:{}",
+        console->debug("Thread[{}] {} Time taken for the encode: {} ms, disk queue:{}  Size:{}",
                       num, encode_item.index, duration, disk_buffer_.size(), tiff_size);
 
         /* mark the camera buffer as reusable */
@@ -1375,30 +1383,54 @@ void DngEncoder::diskThread(int num)
     
         console->trace("Thread[{}]  Save frame to disk: {}", num, disk_item.index);
 
-        console->info("DNG written: {}", filename);
-        console->info("Timecode: {}", disk_item.timecode);
-        
         auto start_time = std::chrono::high_resolution_clock::now();
-        
+
         // Use standard buffered IO instead of O_DIRECT
         int fd = open(filename.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        int err = 0;
 
         if (fd != -1) {
-            // Provide sequential access hint
             posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
-            posix_fadvise(fd, 0, 0, POSIX_FADV_NOREUSE);
-            posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);   // drop file pages ASAP
 
-
-            // Always use actual used size returned by dng_save
-            ssize_t bytes_written = write(fd, disk_item.mem_buf, disk_item.size);
-            if (bytes_written < 0 || static_cast<size_t>(bytes_written) != disk_item.size) {
-                perror("Error writing to file");
+            // write() may legally return short; loop until the whole
+            // frame is out or the kernel reports why it can't be.
+            const uint8_t *p = static_cast<const uint8_t *>(disk_item.mem_buf);
+            size_t left = disk_item.size;
+            while (left > 0) {
+                ssize_t n = write(fd, p, left);
+                if (n < 0) {
+                    if (errno == EINTR)
+                        continue;
+                    err = errno;
+                    break;
+                }
+                if (n == 0) {
+                    err = EIO;
+                    break;
+                }
+                p += n;
+                left -= static_cast<size_t>(n);
             }
-            close(fd);
+
+            if (!err) {
+                // Start writeback now instead of letting dirty pages pile up
+                // for the periodic flush, then drop the pages that are
+                // already clean. Hinting DONTNEED before the write (as this
+                // used to) does nothing: there are no pages yet.
+                sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WRITE);
+                posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+            }
+            if (close(fd) != 0 && !err)
+                err = errno;
         } else {
-            perror("Failed to open file for writing");
+            err = errno;
         }
+
+        if (err)
+            reportWriteError(filename, err);
+        else
+            console->info("DNG written: {}", filename);
+        console->debug("Timecode: {}", disk_item.timecode);
 
         // Clean up
         releasePooledBuffer(static_cast<uint8_t *>(disk_item.mem_buf));
@@ -1410,16 +1442,19 @@ void DngEncoder::diskThread(int num)
             ram_cv_.notify_all();
         }
 
-        /* push any cached arenas back to the kernel */
-        #ifdef __GLIBC__
-            // hand empty arenas back to the kernel
-            malloc_trim(0);
-        #endif
-
         auto end_time = std::chrono::high_resolution_clock::now();
         auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time).count();
-        console->info("Thread[{}] {} Time taken for the disk io: {} milliseconds", num, disk_item.index, duration);
+        console->debug("Thread[{}] {} Time taken for the disk io: {} milliseconds", num, disk_item.index, duration);
     }
+}
+
+void DngEncoder::reportWriteError(const std::string &filename, int err)
+{
+    // Only the first failure of a take is reported; after a disk-full every
+    // following frame fails the same way.
+    int expected = 0;
+    if (write_errno_.compare_exchange_strong(expected, err, std::memory_order_acq_rel))
+        console->error("DNG write failed for {}: {}", filename, strerror(err));
 }
 
 void DngEncoder::clearPool()

@@ -630,6 +630,36 @@ void CinePISound::record_stop(const std::vector<int64_t> &frame_ts_ns,
                       frame_ts_ns.size(), (now - frame_ts_ns.back()) / 1e6);
 }
 
+bool CinePISound::drain(std::chrono::milliseconds timeout)
+{
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    bool logged = false;
+    while (true) {
+        bool busy;
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            // take_ is only still open here if record_stop() was never
+            // called for it, which can't finish on its own; don't wait on it.
+            busy = (take_ && take_->stop_deadline_ns) || !closing_.empty();
+        }
+        {
+            std::lock_guard<std::mutex> lk(queue_mutex_);
+            busy = busy || !finalise_queue_.empty() || finalising_;
+        }
+        if (!busy)
+            return true;
+        if (!logged) {
+            console->info("drain(): waiting for the last take's audio to be written");
+            logged = true;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            console->warn("drain(): gave up after {} ms with audio still pending", timeout.count());
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+}
+
 /* ─────────────────────────────── conform ─────────────────────────────── */
 
 namespace {
@@ -1043,6 +1073,7 @@ void CinePISound::soundThread() {
             if (!finalise_queue_.empty()) {
                 job = std::move(finalise_queue_.front());
                 finalise_queue_.pop_front();
+                finalising_ = true;
             }
         }
         if (job) {
@@ -1051,6 +1082,8 @@ void CinePISound::soundThread() {
             } catch (const std::exception &e) {
                 console->error("finalise({}) failed: {}", job->folder, e.what());
             }
+            std::lock_guard<std::mutex> lk(queue_mutex_);
+            finalising_ = false;
         }
 
         if (udev_fd < 0)

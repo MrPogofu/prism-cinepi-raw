@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -50,6 +51,12 @@ public:
                      const std::array<uint16_t, 3> &date,
                      double sync_offset_ms,
                      double noise_reduction_db);
+
+    // Block until every stopped take has been through post-roll and been
+    // conformed and written, or the timeout runs out. For shutdown: the
+    // capture and finalise threads keep running meanwhile. Returns false
+    // on timeout.
+    bool drain(std::chrono::milliseconds timeout);
 
 private:
     struct TimePoint { int64_t sample; int64_t t_ns; };
@@ -131,6 +138,7 @@ private:
     std::mutex queue_mutex_;
     std::condition_variable queue_cv_;
     std::deque<std::unique_ptr<Take>> finalise_queue_;
+    bool finalising_ = false;            // a take is being conformed (queue_mutex_)
 
     std::atomic<bool> abortThread_;
     std::thread sound_thread_;
