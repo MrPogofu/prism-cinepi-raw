@@ -54,11 +54,7 @@ private:
     void generateXML(std::string fn);
     void publishMicSelection();
     std::vector<std::string> parseArecordAliases();
-    void stopMonitoring();
-    void startMonitoring();
-
-
-
+    void finaliseWav();
 
     int samples_captured;
     uint64_t ts_start, ts_first_buffer_b, ts_first_buffer_a, ts_close_file, ts_end;
@@ -78,11 +74,6 @@ private:
     RawOptions *options_;
     bool abortThread_;
     std::thread sound_thread_;
-
-    std::string getPreferredMonitorOutput();
-    int monitor_pid = -1;
-    FILE* monitor_pipe = nullptr;
-    bool monitoring_ = false;
 
     struct udev *udev;
     struct udev_device *udev_dev;

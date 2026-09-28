@@ -186,8 +186,6 @@ CinePISound::CinePISound(CinePIRecorder *app) :
     app_(app),
     options_(app->GetOptions()),
     abortThread_(false),
-    monitor_pipe(nullptr),
-    monitoring_(false),
     udev(nullptr),
     udev_dev(nullptr),
     udev_mon(nullptr),
@@ -257,8 +255,6 @@ void CinePISound::record_start() {
         return;
     }
 
-    stopMonitoring();
-
     std::ostringstream oss;
     oss << options_->mediaDest << '/' << options_->folder << '/' << options_->folder << ".wav";
     std::string filename = oss.str();
@@ -269,8 +265,6 @@ void CinePISound::record_start() {
         return;
     }
 
-    std::string vu_mode = (audioChannels == 2) ? "stereo" : "mono";
-
     cmdStream.str("");
     cmdStream.clear();
     cmdStream << "arecord"
@@ -280,7 +274,6 @@ void CinePISound::record_start() {
               << " -r " << audioSampleRate
               << " -t wav"
               << " --disable-softvol"
-              << " -V " << vu_mode
               << " " << filename << " 2>&1";
 
     console->info("Executing arecord: {}", cmdStream.str());
@@ -313,10 +306,6 @@ void CinePISound::record_stop() {
         kill(-pid, SIGTERM); // Send to full process group
     }
     console->info("Sound recording stopped.");
-
-    if (canRecordAudio) {
-        startMonitoring();
-    }
 }
 
 bool CinePISound::recording_ended() {
@@ -351,36 +340,6 @@ void CinePISound::detectRecordingDevices() {
         canRecordAudio = true;
     }
     console->debug("Audio device present: {}", canRecordAudio ? "yes" : "no");
-}
-
-void CinePISound::stopMonitoring() {
-    if (monitor_pid > 0) {
-        kill(-monitor_pid, SIGTERM);
-        if (monitor_pipe) {
-            pclose2(monitor_pipe, monitor_pid);
-            monitor_pipe = nullptr;
-        }
-        monitor_pid = -1;
-        monitoring_ = false;
-        console->info("Stopped audio monitoring");
-    }
-}
-
-void CinePISound::startMonitoring() {
-    if (!canRecordAudio || recording_ || record_ || monitoring_) {
-        return;
-    }
-
-    std::string outputDevice = getPreferredMonitorOutput();
-    std::ostringstream mon_cmd;
-    mon_cmd << "alsaloop -C " << defaultDevice
-            << " -P " << outputDevice
-            << " -t 10000 -A 1 -d";
-    console->info("Starting audio monitoring: {}", mon_cmd.str());
-    monitor_pipe = popen2(mon_cmd.str(), "r", monitor_pid);
-    if (monitor_pid > 0 && monitor_pipe) {
-        monitoring_ = true;
-    }
 }
 
 std::vector<std::string> CinePISound::parseArecordAliases() {
@@ -454,80 +413,7 @@ void CinePISound::soundThread() {
         }
 
         if (recording_ended()) {
-            std::ostringstream fn_oss;
-            fn_oss << options_->mediaDest << '/' << options_->folder << '/' << options_->folder << ".wav";
-            std::string filename = fn_oss.str();
-
-            if (!std::filesystem::exists(filename)) break;
-
-            int64_t vts_start = 0, vts_end = 0;
-            int64_t frames = app_->GetEncoder()->timestamps.size();
-            if (frames > 0) {
-                vts_start = app_->GetEncoder()->timestamps.front();
-                vts_end = app_->GetEncoder()->timestamps.back();
-            }
-
-            double vts_delta = (vts_end - vts_start) / 1e9;
-            if (vts_start < static_cast<int64_t>(ts_first_buffer_b)) {
-                console->critical("Frame start before audio!!!!");
-                return;
-            }
-
-            double trim_offset_seconds = AUDIO_TRIM_OFFSET_MS / 1000.0;
-            double start_time = (vts_start - ts_first_buffer_b) / 1e9 - trim_offset_seconds;
-
-            std::ostringstream tmp_oss;
-            tmp_oss << options_->mediaDest << '/' << options_->folder << "/temp.wav";
-            std::ostringstream xml_oss;
-            xml_oss << options_->mediaDest << '/' << options_->folder << "/" << options_->folder << ".xml";
-            std::ostringstream ffmpeg_oss;
-            ffmpeg_oss << "ffmpeg -y -i " << filename
-                       << " -ss " << start_time
-                       << " -t " << vts_delta
-                       << " -ar " << audioSampleRate
-                       << " -acodec pcm_s16le " << tmp_oss.str() << " > /dev/null 2>&1";
-
-            system(ffmpeg_oss.str().c_str());
-            system(("mv " + tmp_oss.str() + " " + filename).c_str());
-
-            generateXML(xml_oss.str());
-
-            if (file_exists(xml_oss.str())) {
-                std::ostringstream bwfedit;
-                bwfedit << "bwfmetaedit " << filename << " --in-iXML=" << xml_oss.str();
-                std::ostringstream bwfedit_core;
-                auto& oTC = app_->GetEncoder()->originationTimeCode;
-                auto& oDt = app_->GetEncoder()->originationDate;
-
-                uint64_t timeReference = (static_cast<uint64_t>(oTC[0]) * 3600 * audioSampleRate)
-                                       + (static_cast<uint64_t>(oTC[1]) * 60 * audioSampleRate)
-                                       + (static_cast<uint64_t>(oTC[2]) * audioSampleRate);
-
-                std::ostringstream timeStr;
-                timeStr << std::setw(2) << std::setfill('0') << static_cast<int>(oTC[0]) << ":"
-                        << std::setw(2) << std::setfill('0') << static_cast<int>(oTC[1]) << ":"
-                        << std::setw(2) << std::setfill('0') << static_cast<int>(oTC[2]);
-                std::ostringstream dateStr;
-                dateStr << std::setw(4) << std::setfill('0') << static_cast<int>(oDt[0]) << "-"
-                        << std::setw(2) << static_cast<int>(oDt[1]) << "-"
-                        << std::setw(2) << static_cast<int>(oDt[2]);
-
-                bwfedit_core << "bwfmetaedit " << filename
-                             << " --BextVersion=1"
-                             << " --Description='CinePI Description'"
-                             << " --Originator='" << options_->ucm.value_or("CinePI") << "'"
-                             << " --OriginatorReference='" << options_->serial << "'"
-                             << " --OriginationDate=" << dateStr.str()
-                             << " --OriginationTime=" << timeStr.str()
-                             << " --TimeReference=" << timeReference;
-
-                system(bwfedit.str().c_str());
-                system(("rm " + xml_oss.str()).c_str());
-                system(bwfedit_core.str().c_str());
-            } else {
-                console->critical("XML does not exist!");
-            }
-
+            finaliseWav();
             vu_meter.fill(0);
         }
 
@@ -549,17 +435,129 @@ void CinePISound::soundThread() {
                     if (canRecordAudio) parseHardwareParams();
                 } else if (action == "remove" && device.find("card") != std::string::npos) {
                     recording_ = false;
-                    canRecordAudio = false;
-                    audioFormat = "";
-                    audioSampleRate = 0;
-                    audioChannels = 0;
                     console->critical("Sound card removed!");
+                    // Another card (e.g. the Codec Zero HAT after a USB mic
+                    // is unplugged) may still be usable, so probe again.
+                    detectRecordingDevices();
+                    if (canRecordAudio) parseHardwareParams();
+                    if (!canRecordAudio) {
+                        audioFormat = "";
+                        audioSampleRate = 0;
+                        audioChannels = 0;
+                    }
                 }
                 udev_device_unref(udev_dev);
             }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
+}
+
+static bool have_command(const char* name) {
+    std::string cmd = std::string("command -v ") + name + " >/dev/null 2>&1";
+    int rc = std::system(cmd.c_str());
+    return rc >= 0 && WIFEXITED(rc) && WEXITSTATUS(rc) == 0;
+}
+
+void CinePISound::finaliseWav() {
+    std::ostringstream fn_oss;
+    fn_oss << options_->mediaDest << '/' << options_->folder << '/' << options_->folder << ".wav";
+    std::string filename = fn_oss.str();
+
+    if (!std::filesystem::exists(filename)) {
+        console->error("finaliseWav(): {} was not written", filename);
+        return;
+    }
+
+    int64_t vts_start = 0, vts_end = 0;
+    int64_t frames = app_->GetEncoder()->timestamps.size();
+    if (frames > 0) {
+        vts_start = app_->GetEncoder()->timestamps.front();
+        vts_end = app_->GetEncoder()->timestamps.back();
+    }
+    double vts_delta = (vts_end - vts_start) / 1e9;
+
+    // Trimming needs the first-buffer timestamp that the patched CinePi
+    // arecord prints. Stock arecord doesn't, and trimming against a zero
+    // timestamp would cut the whole file away, so keep it untrimmed then.
+    if (ts_first_buffer_b == 0) {
+        console->warn("finaliseWav(): arecord gave no first-buffer timestamp; WAV left untrimmed");
+    } else if (vts_start < static_cast<int64_t>(ts_first_buffer_b)) {
+        console->warn("finaliseWav(): first frame is before the first audio buffer; WAV left untrimmed");
+    } else if (!have_command("ffmpeg")) {
+        console->warn("finaliseWav(): ffmpeg not installed; WAV left untrimmed");
+    } else {
+        double trim_offset_seconds = AUDIO_TRIM_OFFSET_MS / 1000.0;
+        double start_time = (vts_start - ts_first_buffer_b) / 1e9 - trim_offset_seconds;
+
+        // Keep the capture's bit depth rather than dropping to 16-bit.
+        const char* codec = audioFormat == "S16_LE" ? "pcm_s16le"
+                          : audioFormat == "S32_LE" ? "pcm_s32le"
+                          : "pcm_s24le";
+
+        std::ostringstream tmp_oss;
+        tmp_oss << options_->mediaDest << '/' << options_->folder << "/temp.wav";
+        std::ostringstream ffmpeg_oss;
+        ffmpeg_oss << "ffmpeg -y -i " << filename
+                   << " -ss " << start_time
+                   << " -t " << vts_delta
+                   << " -ar " << audioSampleRate
+                   << " -acodec " << codec << ' ' << tmp_oss.str() << " > /dev/null 2>&1";
+
+        int rc = system(ffmpeg_oss.str().c_str());
+        if (rc >= 0 && WIFEXITED(rc) && WEXITSTATUS(rc) == 0) {
+            std::filesystem::rename(tmp_oss.str(), filename);
+        } else {
+            console->error("finaliseWav(): ffmpeg trim failed; WAV left untrimmed");
+            std::filesystem::remove(tmp_oss.str());
+        }
+    }
+
+    if (!have_command("bwfmetaedit")) {
+        console->warn("finaliseWav(): bwfmetaedit not installed; WAV has no BWF timecode");
+        return;
+    }
+
+    std::ostringstream xml_oss;
+    xml_oss << options_->mediaDest << '/' << options_->folder << "/" << options_->folder << ".xml";
+    generateXML(xml_oss.str());
+
+    if (!file_exists(xml_oss.str())) {
+        console->error("finaliseWav(): could not write iXML");
+        return;
+    }
+
+    std::ostringstream bwfedit;
+    bwfedit << "bwfmetaedit " << filename << " --in-iXML=" << xml_oss.str();
+    std::ostringstream bwfedit_core;
+    auto& oTC = app_->GetEncoder()->originationTimeCode;
+    auto& oDt = app_->GetEncoder()->originationDate;
+
+    uint64_t timeReference = (static_cast<uint64_t>(oTC[0]) * 3600 * audioSampleRate)
+                           + (static_cast<uint64_t>(oTC[1]) * 60 * audioSampleRate)
+                           + (static_cast<uint64_t>(oTC[2]) * audioSampleRate);
+
+    std::ostringstream timeStr;
+    timeStr << std::setw(2) << std::setfill('0') << static_cast<int>(oTC[0]) << ":"
+            << std::setw(2) << std::setfill('0') << static_cast<int>(oTC[1]) << ":"
+            << std::setw(2) << std::setfill('0') << static_cast<int>(oTC[2]);
+    std::ostringstream dateStr;
+    dateStr << std::setw(4) << std::setfill('0') << static_cast<int>(oDt[0]) << "-"
+            << std::setw(2) << static_cast<int>(oDt[1]) << "-"
+            << std::setw(2) << static_cast<int>(oDt[2]);
+
+    bwfedit_core << "bwfmetaedit " << filename
+                 << " --BextVersion=1"
+                 << " --Description='CinePI Description'"
+                 << " --Originator='" << options_->ucm.value_or("CinePI") << "'"
+                 << " --OriginatorReference='" << options_->serial << "'"
+                 << " --OriginationDate=" << dateStr.str()
+                 << " --OriginationTime=" << timeStr.str()
+                 << " --TimeReference=" << timeReference;
+
+    system(bwfedit.str().c_str());
+    system(("rm " + xml_oss.str()).c_str());
+    system(bwfedit_core.str().c_str());
 }
 
 void CinePISound::generateXML(std::string fn) {
@@ -583,40 +581,34 @@ void CinePISound::generateXML(std::string fn) {
     boost::property_tree::write_xml(fn, tree, std::locale(), settings);
 }
 
-std::string CinePISound::getPreferredMonitorOutput() {
-    std::string jackDetectCmd = "amixer get Headphone | grep '\\[on\\]'";
-    int jackPresent = std::system(jackDetectCmd.c_str());
-    if (WIFEXITED(jackPresent) && WEXITSTATUS(jackPresent) == 0) {
-        console->info("Headphone jack detected — using analog output");
-        return "plughw:CARD=Headphones,DEV=0"; // This should match your actual card name for jack
-    } else {
-        console->info("No headphones detected — using HDMI output (vc4hdmi0)");
-        return "hdmi:CARD=vc4hdmi0,DEV=0";
-    }
-}
-
 void CinePISound::parseHardwareParams() {
     audioFormat.clear();
     defaultDevice.clear();
     audioChannels  = 0;
     canRecordAudio = false;
 
+    // Same order as cinemate's AudioMonitor: USB mics first, then the Codec
+    // Zero HAT (the mic_codeczero dsnoop alias from docs/audio-recording.md).
+    struct NamedConfig { const char* alias; const char* format; int channels; };
+    const NamedConfig named[] = {
+        {"mic_24bit",     "S24_3LE", 2},
+        {"mic_16bit",     "S16_LE",  1},
+        {"mic_codeczero", "S24_3LE", 2},
+    };
+
     for (int rate : {FIXED_AUDIO_SAMPLE_RATE, FALLBACK_AUDIO_SAMPLE_RATE}) {
-        if (tryAudioConfig("mic_24bit", "S24_3LE", 2, rate)) {
-            audioSampleRate = rate;
-            audioFormat    = "S24_3LE";
-            audioChannels  = 2;
-            defaultDevice  = "mic_24bit";
-            canRecordAudio = true;
-            console->info("parseHardwareParams(): using mic_24bit @ {} Hz", rate);
-        } else if (tryAudioConfig("mic_16bit", "S16_LE", 1, rate)) {
-            audioSampleRate = rate;
-            audioFormat    = "S16_LE";
-            audioChannels  = 1;
-            defaultDevice  = "mic_16bit";
-            canRecordAudio = true;
-            console->info("parseHardwareParams(): using mic_16bit @ {} Hz", rate);
-        } else {
+        for (const auto& cfg : named) {
+            if (tryAudioConfig(cfg.alias, cfg.format, cfg.channels, rate)) {
+                audioSampleRate = rate;
+                audioFormat    = cfg.format;
+                audioChannels  = cfg.channels;
+                defaultDevice  = cfg.alias;
+                canRecordAudio = true;
+                console->info("parseHardwareParams(): using {} @ {} Hz", cfg.alias, rate);
+                break;
+            }
+        }
+        if (!canRecordAudio) {
             auto aliases = parseArecordAliases();
             for (const auto& alias : aliases) {
                 for (int channels : {1, 2}) {
@@ -649,12 +641,6 @@ void CinePISound::parseHardwareParams() {
 
     if (canRecordAudio) {
         publishMicSelection();
-    }
-
-    stopMonitoring();
-
-    if (canRecordAudio) {
-        startMonitoring();
     }
 }
 
