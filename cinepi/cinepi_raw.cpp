@@ -194,7 +194,12 @@ static void event_loop(CinePIRecorder &app, CinePIController &controller, CinePI
 		int trigger = controller.triggerRec();
 
         if (trigger > 0) {                       // recording just started
-			controller.folderOpen = create_clip_folder(app.GetOptions(), controller.getClipNumber());
+			// triggerRec() has already named and created the take's folder.
+			// Creating it again here re-generated the name, and when the
+			// timecode frame ticked over in between that left an empty
+			// folder beside the real one (F07 empty, F08 with the frames).
+			if (!controller.folderOpen)
+				controller.folderOpen = create_clip_folder(app.GetOptions(), controller.getClipNumber());
             app.GetEncoder()->resetFrameCount(); // folder already open
 			app.GetEncoder()->reset_encoder();
 			auto fps = controller.nominalFrameRate();
