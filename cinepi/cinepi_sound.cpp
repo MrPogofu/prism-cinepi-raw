@@ -11,6 +11,7 @@
 #include <unordered_set>
 
 #include <fcntl.h>
+#include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -312,7 +313,7 @@ bool CinePISound::openPcm() {
     snd_pcm_hw_params_any(pcm, hw);
     unsigned int urate = static_cast<unsigned int>(rate);
     snd_pcm_uframes_t period = PERIOD_FRAMES;
-    snd_pcm_uframes_t buffer = PERIOD_FRAMES * 16;
+    snd_pcm_uframes_t buffer = static_cast<snd_pcm_uframes_t>(rate / 2);   // 0.5 s of slack
     if ((err = snd_pcm_hw_params_set_access(pcm, hw, SND_PCM_ACCESS_RW_INTERLEAVED)) < 0 ||
         (err = snd_pcm_hw_params_set_format(pcm, hw, alsa_format(fmt))) < 0 ||
         (err = snd_pcm_hw_params_set_channels(pcm, hw, channels)) < 0 ||
@@ -361,6 +362,11 @@ void CinePISound::closePcm() {
 }
 
 void CinePISound::captureThread() {
+    // Same priority as the DNG encode workers, so a busy encoder can't
+    // starve the reader long enough to overrun the capture buffer.
+    if (setpriority(PRIO_PROCESS, 0, -10) != 0)   // 0 = this thread on Linux
+        console->warn("Capture: couldn't raise thread priority: {}", strerror(errno));
+
     while (!abortThread_) {
         reopen_ = false;
         if (!openPcm()) {
@@ -747,7 +753,7 @@ void CinePISound::finalise(Take &take)
     const int64_t tc_frames = std::max<int64_t>(0, take.tc_start_frames);
     const uint64_t time_ref = static_cast<uint64_t>(std::llround(tc_frames * out_rate * den / num));
     const int tb = std::max(1, take.tc_base);
-    char tc_time[16], tc_full[24], date_str[16];
+    char tc_time[48], tc_full[64], date_str[48];
     snprintf(tc_time, sizeof(tc_time), "%02d:%02d:%02d",
              int(tc_frames / (tb * 3600LL)), int((tc_frames / (tb * 60LL)) % 60), int((tc_frames / tb) % 60));
     snprintf(tc_full, sizeof(tc_full), "%s:%02d", tc_time, int(tc_frames % tb));
