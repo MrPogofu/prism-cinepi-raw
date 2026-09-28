@@ -1390,7 +1390,13 @@ void DngEncoder::diskThread(int num)
         int err = 0;
 
         if (fd != -1) {
+            // Plain buffered writes on purpose. Forcing writeback per frame
+            // (sync_file_range) was measured on the PM9B1: same sustained
+            // rate (464 vs 460 MB/s), but it gives up the ~1.5 GB of dirty
+            // page cache that otherwise buffers a take on top of the RAM
+            // pool, so long takes started backing up sooner.
             posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+            posix_fadvise(fd, 0, 0, POSIX_FADV_NOREUSE);
 
             // write() may legally return short; loop until the whole
             // frame is out or the kernel reports why it can't be.
@@ -1412,14 +1418,6 @@ void DngEncoder::diskThread(int num)
                 left -= static_cast<size_t>(n);
             }
 
-            if (!err) {
-                // Start writeback now instead of letting dirty pages pile up
-                // for the periodic flush, then drop the pages that are
-                // already clean. Hinting DONTNEED before the write (as this
-                // used to) does nothing: there are no pages yet.
-                sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WRITE);
-                posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-            }
             if (close(fd) != 0 && !err)
                 err = errno;
         } else {
