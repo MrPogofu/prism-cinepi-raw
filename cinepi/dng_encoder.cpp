@@ -135,6 +135,26 @@ void DngEncoder::setWallClockTimestamp(uint64_t us)
     wallclock_ts_us_ = us;
 }
 
+void DngEncoder::timecodeForIndex(uint64_t idx, uint8_t out[8]) const
+{
+    const int64_t base = timecodeBase();
+    const int64_t per_day = base * 86400;
+    int64_t f = tc_start_frames_ < 0 ? 0 : tc_start_frames_;
+    f = (f + static_cast<int64_t>(idx)) % per_day;
+
+    const int frame  = static_cast<int>(f % base);
+    const int second = static_cast<int>((f / base) % 60);
+    const int minute = static_cast<int>((f / (base * 60)) % 60);
+    const int hour   = static_cast<int>(f / (base * 3600));
+
+    auto bcd = [](int v) { return static_cast<uint8_t>(((v / 10) << 4) | (v % 10)); };
+    out[0] = bcd(frame);
+    out[1] = bcd(second);
+    out[2] = bcd(minute);
+    out[3] = bcd(hour);
+    out[4] = out[5] = out[6] = out[7] = 0;
+}
+
 void pack_8bit_data(const uint16_t* src, uint8_t* dst, size_t num_pixels) {
     for (size_t i = 0; i < num_pixels; i++) {
         dst[0] = src[i];
@@ -507,6 +527,31 @@ void DngEncoder::EncodeBuffer2(int fd, size_t size, void *mem, StreamInfo const 
         }
 
         std::lock_guard<std::mutex> lock(encode_mutex_);
+
+        if (index_ == 0)
+        {
+            // The first frame of a take fixes the timecode for the whole
+            // take; every later frame is this plus its index. This runs on
+            // the event loop right after the controller has set the wall
+            // clock for this same frame, which the encode workers can't
+            // rely on (by the time they run it belongs to a later frame).
+            uint64_t ts_us = wallclock_ts_us_ ? wallclock_ts_us_ : static_cast<uint64_t>(timestamp_us);
+            time_t secs = static_cast<time_t>(ts_us / 1'000'000);
+            struct tm lt;
+            localtime_r(&secs, &lt);
+            const int64_t base = timecodeBase();
+            const int64_t sec_of_day = lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec;
+            tc_start_frames_ = sec_of_day * base
+                             + static_cast<int64_t>((ts_us % 1'000'000) * base / 1'000'000);
+
+            uint8_t tc[8];
+            timecodeForIndex(0, tc);
+            std::copy(std::begin(tc), std::end(tc), originationTimeCode.begin());
+            originationDate[0] = static_cast<uint16_t>(lt.tm_year + 1900);
+            originationDate[1] = static_cast<uint16_t>(lt.tm_mon + 1);
+            originationDate[2] = static_cast<uint16_t>(lt.tm_mday);
+        }
+
         EncodeItem item = { mem, size, info, lomem, losize, loinfo, thumb, metadata, timestamp_us, index_++ };
         encode_queue_.push(item);
         encode_cond_var_.notify_one();
@@ -916,19 +961,12 @@ size_t DngEncoder::dng_save([[maybe_unused]] int                /*thread_num*/,
 
     /* ──  5b.  Per-frame capture metadata from libcamera  ─────── */
 
-    // fallback: use CLI --framerate (same behaviour as old encoder)
-    int32_t fpsRat[2] = {
-        static_cast<int32_t>(*options_->framerate + 0.5),   // numerator
-        1000                                                      // denominator
-    };
-
-    // preferred: per-frame value from libcamera metadata
-    double fps_actual = fpsRat[0];
+    // Sensor frame rate for the description text: libcamera's per-frame
+    // FrameDuration (µs) when present, else the --framerate option.
+    double fps_actual = *options_->framerate;
     if (auto fd = metadata.get(controls::FrameDuration); fd && *fd > 0)
-    {
-        fps_actual = 1e9 / static_cast<double>(*fd);              // ns → fps
-        fpsRat[0] = static_cast<int32_t>(fps_actual + 0.5);       // numerator
-    }
+        fps_actual = 1e6 / static_cast<double>(*fd);
+    int32_t fpsRat[2];
 
     /* ------------------------------------------------------------------
     *  Choose wall-clock if the controller supplied one, otherwise
@@ -941,22 +979,16 @@ size_t DngEncoder::dng_save([[maybe_unused]] int                /*thread_num*/,
     tv.tv_sec  = ts_us / 1'000'000;
     tv.tv_usec = ts_us % 1'000'000;
 
-    struct tm *lt = localtime(&tv.tv_sec);
-    int fps = fpsRat[0] / fpsRat[1];
-    int frame = static_cast<int>((tv.tv_usec * fps) / 1'000'000);
-    uint8_t tc[8] = {
-        static_cast<uint8_t>(((frame     /10)<<4)|(frame     %10)),
-        static_cast<uint8_t>(((lt->tm_sec/10)<<4)|(lt->tm_sec%10)),
-        static_cast<uint8_t>(((lt->tm_min/10)<<4)|(lt->tm_min%10)),
-        static_cast<uint8_t>(((lt->tm_hour/10)<<4)|(lt->tm_hour%10)),
-        0,0,0,0
-    };
+    struct tm lt_buf;
+    struct tm *lt = localtime_r(&tv.tv_sec, &lt_buf);
 
-    /* store time-code & date for other modules */
-    std::copy(std::begin(tc), std::end(tc), originationTimeCode.begin());
-    originationDate[0] = static_cast<uint16_t>(lt->tm_year + 1900);
-    originationDate[1] = static_cast<uint16_t>(lt->tm_mon + 1);
-    originationDate[2] = static_cast<uint16_t>(lt->tm_mday);
+    /* Consecutive timecode from the take's first frame (see EncodeBuffer2) */
+    uint8_t tc[8];
+    timecodeForIndex(fn, tc);
+
+    /* FrameRate tag: the rate the take plays back at, not the measured one */
+    fpsRat[0] = nominal_fps_num_;
+    fpsRat[1] = nominal_fps_den_;
 
     /* DateTimeOriginal */
     char dateStr[20];
@@ -1266,7 +1298,8 @@ void DngEncoder::encodeThread(int num)
             encode_item.index);
 
         /* convert BCD timecode to string right after dng_save */
-        auto &tc_bcd = originationTimeCode;
+        uint8_t tc_bcd[8];
+        timecodeForIndex(encode_item.index, tc_bcd);
         int hour  = ((tc_bcd[3] >> 4) & 0xF) * 10 + (tc_bcd[3] & 0xF);
         int minute= ((tc_bcd[2] >> 4) & 0xF) * 10 + (tc_bcd[2] & 0xF);
         int second= ((tc_bcd[1] >> 4) & 0xF) * 10 + (tc_bcd[1] & 0xF);

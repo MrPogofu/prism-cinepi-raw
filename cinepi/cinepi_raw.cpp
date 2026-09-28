@@ -148,12 +148,19 @@ static void event_loop(CinePIRecorder &app, CinePIController &controller, CinePI
         if (trigger > 0) {                       // recording just started
 			controller.folderOpen = create_clip_folder(app.GetOptions(), controller.getClipNumber());
             app.GetEncoder()->resetFrameCount(); // folder already open
-			app.GetEncoder()->reset_encoder(); 
+			app.GetEncoder()->reset_encoder();
+			auto fps = controller.nominalFrameRate();
+			app.GetEncoder()->setNominalFrameRate(fps.first, fps.second);
+			console->info("Take frame rate {}/{}", fps.first, fps.second);
             sound.record_start();
         }
         else if (trigger < 0) {                  // recording stopped
 			controller.folderOpen = false;
-            sound.record_stop();
+			DngEncoder *enc = app.GetEncoder();
+            sound.record_stop(enc->timestamps,
+                              { enc->nominalFpsNum(), enc->nominalFpsDen() },
+                              enc->timecodeStartFrames(), enc->timecodeBase(),
+                              enc->originationDate, controller.audioSyncOffsetMs());
         }
 
 		// send frame to dng encoder and save to disk

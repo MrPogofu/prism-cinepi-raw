@@ -198,6 +198,51 @@ class CinePIController : public CinePIState
         return 0;                                   // steady state, nothing to do
     }
 
+    /* The frame rate the operator picked, as a rational, for the DNG
+     * FrameRate tag, the timecode base and the audio conform.
+     *
+     * Cinemate sends the sensor a slightly different rate (fps × a
+     * per-sensor correction factor) and keeps the operator's choice in
+     * fps_user. Rates within 0.2% of a standard rate snap to it, so
+     * 23.976 comes out as exactly 24000/1001. */
+    std::pair<int32_t, int32_t> nominalFrameRate()
+    {
+        double fps = 0.0;
+        try {
+            if (auto v = redis_->get("fps_user"); v && !v->empty())
+                fps = std::stod(*v);
+        } catch (...) {}
+        if (fps <= 0.0)
+            fps = options_->framerate.value_or(24.0);
+
+        static const std::pair<int32_t, int32_t> standard[] = {
+            {24000, 1001}, {24, 1}, {25, 1}, {30000, 1001}, {30, 1},
+            {48000, 1001}, {48, 1}, {50, 1}, {60000, 1001}, {60, 1},
+        };
+        std::pair<int32_t, int32_t> best{0, 0};
+        double best_err = 0.002;
+        for (const auto &r : standard)
+        {
+            double err = std::abs(fps / (double(r.first) / r.second) - 1.0);
+            if (err < best_err) { best_err = err; best = r; }
+        }
+        if (best.first)
+            return best;
+        return { static_cast<int32_t>(std::lround(fps * 1000.0)), 1000 };
+    }
+
+    /* Extra delay (ms) applied to the audio when it is conformed to the
+     * frames; positive moves the sound later. Set in Redis as
+     * audio_sync_offset_ms after checking a clap. */
+    double audioSyncOffsetMs()
+    {
+        try {
+            if (auto v = redis_->get("audio_sync_offset_ms"); v && !v->empty())
+                return std::stod(*v);
+        } catch (...) {}
+        return 0.0;
+    }
+
 
     protected:
 

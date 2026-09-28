@@ -37,8 +37,29 @@ public:
 		timestamps.clear();
 		originationTimeCode.fill(0);
 		originationDate.fill(0);
+		tc_start_frames_ = -1;
 		index_ = 0;
 	}
+
+	/* Frame rate the take is meant to play back at (e.g. 24/1 or
+	 * 24000/1001). Written as the CinemaDNG FrameRate and used as the
+	 * timecode base, rather than the sensor's measured rate, which is
+	 * only ever close to it. Set before the first frame of a take. */
+	void setNominalFrameRate(int32_t num, int32_t den){
+		nominal_fps_num_ = num;
+		nominal_fps_den_ = den;
+	}
+	int32_t nominalFpsNum() const { return nominal_fps_num_; }
+	int32_t nominalFpsDen() const { return nominal_fps_den_; }
+	/* Timecode base in whole frames per second (24 for 23.976, NDF). */
+	int timecodeBase() const {
+		return (nominal_fps_num_ + nominal_fps_den_ - 1) / nominal_fps_den_;
+	}
+	/* First frame's timecode, as frames since midnight at timecodeBase(),
+	 * or -1 before the first frame of a take. */
+	int64_t timecodeStartFrames() const { return tc_start_frames_; }
+	/* BCD SMPTE timecode (frames, secs, mins, hours) of frame idx. */
+	void timecodeForIndex(uint64_t idx, uint8_t out[8]) const;
 
 	size_t dng_save(int thread_num,
 		const uint8_t *mem_buf,
@@ -95,6 +116,10 @@ public:
 private:
     /* NEW – cached wall-clock timestamp (0 = not set yet) */
     uint64_t wallclock_ts_us_ { 0 };
+
+    int32_t nominal_fps_num_ { 24 };
+    int32_t nominal_fps_den_ { 1 };
+    int64_t tc_start_frames_ { -1 };
 
     /* ──  NEW: in-RAM buffer accounting  ─────────────────────── */
     std::atomic<size_t>   ram_buffers_{0};   /* # TIFF blocks living in RAM   */
