@@ -29,6 +29,7 @@ sources = [
   'previewFrameStage.cpp',
   'cinepi_controller.cpp',
   'cinepi_sound.cpp',
+  'audio_denoise.cpp',
   'cinepi_state.cpp',
   'utils.cpp',
   'cinepi_options.cpp',

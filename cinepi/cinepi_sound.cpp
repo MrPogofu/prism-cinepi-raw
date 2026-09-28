@@ -1,4 +1,5 @@
 #include "cinepi_sound.hpp"
+#include "audio_denoise.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -110,6 +111,9 @@ CinePISound::~CinePISound() {
     queue_cv_.notify_all();
     if (capture_thread_.joinable())
         capture_thread_.join();
+    writer_cv_.notify_all();
+    if (writer_thread_.joinable())
+        writer_thread_.join();
     if (sound_thread_.joinable())
         sound_thread_.join();
     if (udev_mon)
@@ -127,6 +131,7 @@ void CinePISound::start() {
 
     sound_thread_   = std::thread(&CinePISound::soundThread, this);
     capture_thread_ = std::thread(&CinePISound::captureThread, this);
+    writer_thread_  = std::thread(&CinePISound::writerThread, this);
 }
 
 /* ─────────────────────────────── device selection ─────────────────────────────── */
@@ -435,17 +440,14 @@ void CinePISound::onAudio(const uint8_t *data, int64_t frames, int64_t now_ns, i
         }
         ring_frames_ = std::min(ring_cap, ring_frames_ + n);
 
-        if (take_ && take_->capture) {
-            if (src) {
-                fwrite(src, frame_bytes, n, take_->capture);
-            } else {
-                std::vector<uint8_t> zeros(frame_bytes * std::min<int64_t>(n, rate), 0);
-                for (int64_t left = n; left > 0; ) {
-                    int64_t c = std::min<int64_t>(left, rate);
-                    fwrite(zeros.data(), frame_bytes, c, take_->capture);
-                    left -= c;
-                }
-            }
+        // Never touch the disk here: a write can block for a second or more
+        // while the DNG writers are flushing, which overruns the capture.
+        // The writer thread spools take_->pending to the capture file.
+        if (take_) {
+            if (src)
+                take_->pending.insert(take_->pending.end(), src, src + n * frame_bytes);
+            else
+                take_->pending.resize(take_->pending.size() + n * frame_bytes, 0);
         }
         total_samples_ += n;
     };
@@ -479,22 +481,20 @@ void CinePISound::onAudio(const uint8_t *data, int64_t frames, int64_t now_ns, i
         take->format = stream_format_;
         take->channels = stream_channels_;
         take->rate = rate;
-        take->capture = fopen(take->capture_path.c_str(), "wb");
-        if (!take->capture) {
-            console->error("Capture: can't create {}: {}", take->capture_path, strerror(errno));
-        } else {
-            const int64_t ring_cap = static_cast<int64_t>(ring_.size() / frame_bytes);
-            const int64_t start = (ring_pos_ - ring_frames_ + ring_cap) % ring_cap;
-            for (int64_t done = 0; done < ring_frames_; ) {
-                int64_t pos = (start + done) % ring_cap;
-                int64_t chunk = std::min(ring_frames_ - done, ring_cap - pos);
-                fwrite(&ring_[pos * frame_bytes], frame_bytes, chunk, take->capture);
-                done += chunk;
-            }
-            take->file_start_sample = total_samples_ - ring_frames_;
-            take->points.assign(recent_points_.begin(), recent_points_.end());
-            take_ = std::move(take);
+        const int64_t ring_cap = static_cast<int64_t>(ring_.size() / frame_bytes);
+        const int64_t start = (ring_pos_ - ring_frames_ + ring_cap) % ring_cap;
+        take->pending.reserve(static_cast<size_t>(rate) * frame_bytes * 2);
+        for (int64_t done = 0; done < ring_frames_; ) {
+            int64_t pos = (start + done) % ring_cap;
+            int64_t chunk = std::min(ring_frames_ - done, ring_cap - pos);
+            const uint8_t *p = &ring_[pos * frame_bytes];
+            take->pending.insert(take->pending.end(), p, p + chunk * frame_bytes);
+            done += chunk;
         }
+        take->file_start_sample = total_samples_ - ring_frames_;
+        take->points.assign(recent_points_.begin(), recent_points_.end());
+        take_ = std::move(take);
+        writer_cv_.notify_one();
     }
 
     append(data, frames);
@@ -515,20 +515,73 @@ void CinePISound::closeTake(int64_t now_ns)
 {
     if (!take_)
         return;
-    if (take_->capture) {
-        fclose(take_->capture);
-        take_->capture = nullptr;
-    }
     if (!take_->stop_deadline_ns) {
         // The stream went away mid-take; finalise what we have.
         console->warn("Capture: take {} cut short by a device change", take_->folder);
         take_->stop_deadline_ns = now_ns;
     }
-    {
-        std::lock_guard<std::mutex> qlk(queue_mutex_);
-        finalise_queue_.push_back(std::move(take_));
+    // The writer thread flushes what's left, closes the file and queues
+    // the take for finalise().
+    closing_.push_back(std::move(take_));
+    writer_cv_.notify_one();
+}
+
+void CinePISound::writerThread()
+{
+    struct Work { Take *take; std::vector<uint8_t> data; bool last; };
+    std::vector<std::unique_ptr<Take>> finished;
+
+    while (true) {
+        std::vector<Work> work;
+        bool stop;
+        {
+            std::unique_lock<std::mutex> lk(state_mutex_);
+            writer_cv_.wait_for(lk, std::chrono::milliseconds(100));
+            stop = abortThread_;
+            // Swap buffers out under the lock; the writes happen outside it.
+            if (take_ && !take_->pending.empty()) {
+                work.push_back({ take_.get(), {}, false });
+                work.back().data.swap(take_->pending);
+            }
+            for (auto &t : closing_) {
+                work.push_back({ t.get(), {}, true });
+                work.back().data.swap(t->pending);
+                finished.push_back(std::move(t));
+            }
+            closing_.clear();
+        }
+
+        for (auto &w : work) {
+            Take &t = *w.take;
+            if (!t.capture && !t.capture_failed) {
+                t.capture = fopen(t.capture_path.c_str(), "wb");
+                if (!t.capture) {
+                    t.capture_failed = true;
+                    console->error("Capture: can't create {}: {}", t.capture_path, strerror(errno));
+                }
+            }
+            if (t.capture && !w.data.empty() &&
+                fwrite(w.data.data(), 1, w.data.size(), t.capture) != w.data.size()) {
+                console->error("Capture: writing {} failed: {}", t.capture_path, strerror(errno));
+                t.capture_failed = true;
+            }
+            if (w.last && t.capture) {
+                fclose(t.capture);
+                t.capture = nullptr;
+            }
+        }
+
+        if (!finished.empty()) {
+            std::lock_guard<std::mutex> qlk(queue_mutex_);
+            for (auto &t : finished)
+                finalise_queue_.push_back(std::move(t));
+            finished.clear();
+            queue_cv_.notify_one();
+        }
+
+        if (stop)
+            break;
     }
-    queue_cv_.notify_one();
 }
 
 void CinePISound::record_start() {
@@ -551,7 +604,8 @@ void CinePISound::record_stop(const std::vector<int64_t> &frame_ts_ns,
                               std::pair<int32_t, int32_t> nominal_fps,
                               int64_t tc_start_frames, int tc_base,
                               const std::array<uint16_t, 3> &date,
-                              double sync_offset_ms)
+                              double sync_offset_ms,
+                              double noise_reduction_db)
 {
     std::lock_guard<std::mutex> lk(state_mutex_);
     start_requested_ = false;
@@ -566,6 +620,7 @@ void CinePISound::record_stop(const std::vector<int64_t> &frame_ts_ns,
     take_->tc_base = tc_base;
     take_->date = date;
     take_->sync_offset_ms = sync_offset_ms;
+    take_->noise_reduction_db = noise_reduction_db;
     take_->stop_deadline_ns = now + POSTROLL_NS;
 
     // SensorTimestamp should be CLOCK_MONOTONIC; the last frame is only a
@@ -813,13 +868,19 @@ void CinePISound::finalise(Take &take)
         return;
     }
 
-    const std::string tmp_path = take.wav_path + ".tmp";
-    FILE *out = fopen(tmp_path.c_str(), "wb");
-    if (!out) {
-        console->error("finalise({}): can't write {}", take.folder, tmp_path);
-        ::close(fd);
-        return;
+    // With noise reduction on, the main WAV is the cleaned one and the
+    // conform alone goes to audio_unprocessed/, so it's never destructive.
+    const bool denoise = take.noise_reduction_db > 0.0;
+    const std::string dir = std::filesystem::path(take.wav_path).parent_path().string();
+    const std::string unproc_path = dir + "/audio_unprocessed/" + take.folder + ".wav";
+    struct Out { std::string final_path, tmp_path; FILE *f = nullptr; };
+    std::vector<Out> outs;
+    outs.push_back({ take.wav_path, take.wav_path + ".tmp" });
+    if (denoise) {
+        std::filesystem::create_directories(dir + "/audio_unprocessed");
+        outs.push_back({ unproc_path, unproc_path + ".tmp" });
     }
+
     std::vector<uint8_t> hdr;
     auto chunk = [&](const char *id, const void *p, uint64_t size) {
         hdr.insert(hdr.end(), id, id + 4);
@@ -836,16 +897,44 @@ void CinePISound::finalise(Take &take)
     chunk("iXML", ixml.data(), ixml.size());
     hdr.insert(hdr.end(), {'d', 'a', 't', 'a'});
     put_le(hdr, data_size, 4);
-    bool io_ok = fwrite(hdr.data(), 1, hdr.size(), out) == hdr.size();
+
+    bool io_ok = true;
+    for (auto &o : outs) {
+        o.f = fopen(o.tmp_path.c_str(), "wb");
+        if (!o.f) {
+            console->error("finalise({}): can't write {}", take.folder, o.tmp_path);
+            io_ok = false;
+        } else {
+            io_ok = io_ok && fwrite(hdr.data(), 1, hdr.size(), o.f) == hdr.size();
+        }
+    }
+
+    const double full_scale_in = in_bytes == 2 ? 32768.0 : in_bytes == 3 ? 8388608.0 : 2147483648.0;
+    const double full_scale_out = out_bits == 16 ? 32768.0 : 8388608.0;
+    std::vector<uint8_t> obuf;
+    auto write_pcm = [&](FILE *f, const float *v, size_t count) {
+        obuf.resize(count * out_bytes);
+        uint8_t *o = obuf.data();
+        for (size_t i = 0; i < count; ++i) {
+            int64_t q = std::llround(static_cast<double>(v[i]) * full_scale_out);
+            q = std::clamp<int64_t>(q, static_cast<int64_t>(-full_scale_out), static_cast<int64_t>(full_scale_out) - 1);
+            for (int b = 0; b < out_bytes; ++b)
+                *o++ = static_cast<uint8_t>(static_cast<uint64_t>(q) >> (8 * b));
+        }
+        return fwrite(obuf.data(), 1, obuf.size(), f) == obuf.size();
+    };
+
+    std::unique_ptr<NoiseReducer> nr;
+    if (denoise)
+        nr = std::make_unique<NoiseReducer>(ch, out_rate, take.noise_reduction_db);
+    std::vector<float> cleaned;
 
     // Resample block by block.
     const auto &table = sinc_table();
-    const double full_scale_in = in_bytes == 2 ? 32768.0 : in_bytes == 3 ? 8388608.0 : 2147483648.0;
-    const double full_scale_out = out_bits == 16 ? 32768.0 : 8388608.0;
     constexpr int64_t BLOCK = 8192;
     std::vector<double> pos(BLOCK);
-    std::vector<float> in;
-    std::vector<uint8_t> raw, obuf;
+    std::vector<float> in, conformed;
+    std::vector<uint8_t> raw;
 
     for (int64_t n0 = 0; n0 < out_frames && io_ok; n0 += BLOCK) {
         const int64_t nb = std::min(BLOCK, out_frames - n0);
@@ -878,8 +967,7 @@ void CinePISound::finalise(Take &take)
             }
         }
 
-        obuf.resize(nb * ch * out_bytes);
-        uint8_t *o = obuf.data();
+        conformed.resize(nb * ch);
         for (int64_t i = 0; i < nb; ++i) {
             const double x = pos[i];
             const int64_t xi = static_cast<int64_t>(std::floor(x));
@@ -895,25 +983,39 @@ void CinePISound::finalise(Take &take)
                     const float w = w0[j] + a * (w1[j] - w0[j]);
                     acc += w * in[(base + j) * ch + c];
                 }
-                int64_t v = std::llround(acc * full_scale_out);
-                v = std::clamp<int64_t>(v, static_cast<int64_t>(-full_scale_out), static_cast<int64_t>(full_scale_out) - 1);
-                for (int b = 0; b < out_bytes; ++b)
-                    *o++ = static_cast<uint8_t>(static_cast<uint64_t>(v) >> (8 * b));
+                conformed[i * ch + c] = static_cast<float>(acc);
             }
         }
-        io_ok = fwrite(obuf.data(), 1, obuf.size(), out) == obuf.size();
+
+        if (denoise) {
+            io_ok = write_pcm(outs[1].f, conformed.data(), conformed.size());
+            nr->process(conformed.data(), nb, cleaned);
+            io_ok = io_ok && write_pcm(outs[0].f, cleaned.data(), cleaned.size());
+            cleaned.clear();
+        } else {
+            io_ok = write_pcm(outs[0].f, conformed.data(), conformed.size());
+        }
     }
-    if (data_size & 1)
-        fputc(0, out);
-    io_ok = (fclose(out) == 0) && io_ok;
+    if (denoise && io_ok) {
+        nr->flush(cleaned);
+        io_ok = write_pcm(outs[0].f, cleaned.data(), cleaned.size());
+    }
+    for (auto &o : outs) {
+        if (!o.f) continue;
+        if (data_size & 1)
+            fputc(0, o.f);
+        io_ok = (fclose(o.f) == 0) && io_ok;
+    }
     ::close(fd);
 
     if (!io_ok) {
         console->error("finalise({}): writing the WAV failed; keeping {}", take.folder, take.capture_path);
-        std::filesystem::remove(tmp_path);
+        for (auto &o : outs)
+            std::filesystem::remove(o.tmp_path);
         return;
     }
-    std::filesystem::rename(tmp_path, take.wav_path);
+    for (auto &o : outs)
+        std::filesystem::rename(o.tmp_path, o.final_path);
     std::filesystem::remove(take.capture_path);
 
     const double sensor_fps = 1e9 / t_frame;
@@ -922,6 +1024,9 @@ void CinePISound::finalise(Take &take)
                   take.folder, nfr, out_frames, tc_full, rate_str, sensor_fps,
                   (nominal_ns / ns_per_sample - 1.0) * 1e6, ratio, first_src * 1e3 / take.rate,
                   seg_start.size() - 1, jitter / 1e6, take.sync_offset_ms);
+    if (denoise)
+        console->info("finalise({}): noise reduction up to {:.0f} dB, average {:.1f} dB; unprocessed copy in audio_unprocessed/",
+                      take.folder, take.noise_reduction_db, nr->averageGainDb());
 }
 
 /* ─────────────────────────────── housekeeping ─────────────────────────────── */

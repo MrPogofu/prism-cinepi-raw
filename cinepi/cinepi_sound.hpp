@@ -48,7 +48,8 @@ public:
                      std::pair<int32_t, int32_t> nominal_fps,
                      int64_t tc_start_frames, int tc_base,
                      const std::array<uint16_t, 3> &date,
-                     double sync_offset_ms);
+                     double sync_offset_ms,
+                     double noise_reduction_db);
 
 private:
     struct TimePoint { int64_t sample; int64_t t_ns; };
@@ -57,7 +58,9 @@ private:
         std::string folder;
         std::string wav_path;
         std::string capture_path;
-        FILE *capture = nullptr;
+        FILE *capture = nullptr;         // only touched by the writer thread
+        bool capture_failed = false;
+        std::vector<uint8_t> pending;    // captured, not yet written (state_mutex_)
         int64_t file_start_sample = 0;   // stream sample index of the file's first frame
         int64_t stop_deadline_ns = 0;    // 0 while the take is still rolling
         std::vector<TimePoint> points;
@@ -69,6 +72,7 @@ private:
         int tc_base = 24;
         std::array<uint16_t, 3> date{};
         double sync_offset_ms = 0.0;
+        double noise_reduction_db = 0.0;
 
         // Capture format
         std::string format;
@@ -82,6 +86,7 @@ private:
     void closePcm();
     void onAudio(const uint8_t *data, int64_t frames, int64_t now_ns, int64_t delay);
     void closeTake(int64_t now_ns);
+    void writerThread();
     void finalise(Take &take);
 
     void init_udev();
@@ -117,6 +122,7 @@ private:
     int64_t ring_pos_ = 0;               // next write position (frames)
     std::deque<TimePoint> recent_points_;
     std::unique_ptr<Take> take_;
+    std::vector<std::unique_ptr<Take>> closing_;   // stopped, still being written
     bool start_requested_ = false;
     std::string pending_folder_;
     bool xrun_ = false;
@@ -129,6 +135,8 @@ private:
     std::atomic<bool> abortThread_;
     std::thread sound_thread_;
     std::thread capture_thread_;
+    std::thread writer_thread_;
+    std::condition_variable writer_cv_;
 
     struct udev *udev;
     struct udev_monitor *udev_mon;

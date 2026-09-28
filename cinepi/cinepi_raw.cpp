@@ -160,7 +160,8 @@ static void event_loop(CinePIRecorder &app, CinePIController &controller, CinePI
             sound.record_stop(enc->timestamps,
                               { enc->nominalFpsNum(), enc->nominalFpsDen() },
                               enc->timecodeStartFrames(), enc->timecodeBase(),
-                              enc->originationDate, controller.audioSyncOffsetMs());
+                              enc->originationDate, controller.audioSyncOffsetMs(),
+                              controller.audioNoiseReductionDb());
         }
 
 		// send frame to dng encoder and save to disk
