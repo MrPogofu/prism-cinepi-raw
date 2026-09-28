@@ -243,10 +243,15 @@ class CinePIController : public CinePIState
         return 0.0;
     }
 
-    /* Most the noise reducer may cut any band by, in dB (0 = off). Set in
-     * Redis as audio_noise_reduction_db; 12 unless set. */
+    /* Most the noise reducer may cut any band by, in dB (0 = off). The
+     * on/off switch is audio_noise_reduction (cinemate's toggle, on unless
+     * set to 0); the strength is audio_noise_reduction_db, 12 unless set. */
     double audioNoiseReductionDb()
     {
+        try {
+            if (auto on = redis_->get("audio_noise_reduction"); on && *on == "0")
+                return 0.0;
+        } catch (...) {}
         try {
             if (auto v = redis_->get("audio_noise_reduction_db"); v && !v->empty())
                 return std::clamp(std::stod(*v), 0.0, 30.0);
