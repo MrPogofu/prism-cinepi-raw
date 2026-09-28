@@ -60,7 +60,7 @@ void CinePIController::sync(){
 
     auto framerate = pipe_replies.get<OptionalString>(2);
     if(framerate){
-        framerate_ = stoi(*framerate);
+        framerate_ = stof(*framerate);   // fractional, e.g. 23.9856 (stoi made it 23)
     }else{
         framerate_ = CP_DEF_FRAMERATE;
         redis_->set(CONTROL_KEY_FRAMERATE, to_string(framerate_)); 
