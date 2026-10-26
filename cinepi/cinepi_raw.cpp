@@ -238,6 +238,14 @@ static void event_loop(CinePIRecorder &app, CinePIController &controller, CinePI
 			}
 		}
 
+		// Preview rate cap: frames that are not due skip the overlay blend
+		// and the display (the previewFrame stage skips its export too).
+		// The rate follows the fps setting, so it is recomputed every frame.
+		previewSetRate(options->framerate.value_or(completed_request->framerate),
+		               options->preview_max_fps);
+		if (!previewFrameDue(completed_request))
+			continue;
+
 		// blend CineMate preview overlays (focus peaking, meters, grids)
 		// into the display frame. Runs after EncodeBuffer so recorded DNGs
 		// and their thumbnails never contain the overlay.

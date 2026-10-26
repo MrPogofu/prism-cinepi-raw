@@ -61,4 +61,7 @@ struct RawOptions : public VideoOptions
     std::optional<std::vector<int>> disk_affinity;
     std::optional<int> encode_nice;
     std::optional<int> disk_nice;
+
+    /* most frames/s sent to the display and the preview bridge (0 = all) */
+    float preview_max_fps { 0.0f };
 };

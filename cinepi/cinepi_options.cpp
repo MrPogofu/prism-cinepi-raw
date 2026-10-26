@@ -208,7 +208,11 @@ CinePiOptions::CinePiOptions()
                     "Nice level (-20..19) for encode workers")
                 ("disk-nice",
                     value<int>(),
-                    "Nice level (-20..19) for disk workers");
+                    "Nice level (-20..19) for disk workers")
+                ("preview-fps",
+                    value<float>()->default_value(0.0f),
+                    "Most frames per second sent to the display and the preview "
+                    "bridge; every Nth frame, so the cadence stays even (0 = every frame)");
         options_.add(cinepi_group);
 }
 
@@ -481,6 +485,23 @@ bool CinePiOptions::Parse(int argc, char *argv[])
                         continue;
                 }
 
+                if (arg.rfind("--preview-fps=", 0) == 0 || arg == "--preview-fps") {
+                        std::string v;
+                        if (arg == "--preview-fps") {
+                                if (i + 1 >= argc)
+                                        throw std::runtime_error("--preview-fps requires a value");
+                                v = argv[++i];
+                        } else {
+                                v = arg.substr(sizeof("--preview-fps=") - 1);
+                        }
+                        try {
+                                RawOptions::preview_max_fps = std::max(0.0f, std::stof(v));
+                        } catch (const std::exception &) {
+                                throw std::runtime_error("--preview-fps requires a number");
+                        }
+                        continue;
+                }
+
                 /* not a CinePi flag – forward it */
                 forward.push_back(argv[i]);
         }
@@ -548,6 +569,7 @@ bool CinePiOptions::Parse(int argc, char *argv[])
                       cpuListToString(RawOptions::disk_affinity),
                       RawOptions::encode_nice ? std::to_string(*RawOptions::encode_nice) : std::string("auto"),
                       RawOptions::disk_nice ? std::to_string(*RawOptions::disk_nice) : std::string("auto"));
+        spdlog::info("cinepi-cli: preview_fps={}", RawOptions::preview_max_fps);
 
         return ok;
 }

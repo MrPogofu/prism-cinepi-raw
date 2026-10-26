@@ -1,6 +1,7 @@
 #include "cinepi_controller.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <iomanip>
 #include <sstream>
 
@@ -263,13 +264,40 @@ void CinePIController::process(CompletedRequestPtr &completed_request)
     }
 
     /* ────────────────────────────────────────────────────────────── */
-    /*  2. Publish live stats                                        */
+    /*  2. Feed encoder with µs-since-epoch (for DNG time-code)      */
+    /*     Every frame, whatever happens to the stats below.          */
     /* ────────────────────────────────────────────────────────────── */
+    app_->GetEncoder()->setWallClockTimestamp(epoch_ns / 1'000ULL); // µs
+
+    /* ────────────────────────────────────────────────────────────── */
+    /*  3. Publish live stats, at most every kStatsInterval           */
+    /*                                                                */
+    /*  Every publish fans out through CineMate's listener and its    */
+    /*  key-change handlers; at 43 fps that was a large share of the  */
+    /*  CPU the camera has. A frame that is off rate by more than     */
+    /*  1 fps is always sent, so CineMate's drop detection, which     */
+    /*  looks at each message's framerate, still sees every one.      */
+    /*  So are a count reset and a take's first frame: take_still()   */
+    /*  stops as soon as it sees framecount reach 1.                  */
+    /* ────────────────────────────────────────────────────────────── */
+    const auto now = std::chrono::steady_clock::now();
+    const unsigned int frames = app_->GetEncoder()->getFrameCount();
+    const float target_fps = options_->framerate.value_or(0.0f);
+    const bool off_rate = target_fps > 0.0f &&
+                          std::fabs(completed_request->framerate - target_fps) > 1.0f;
+    const bool due = off_rate || frames < last_stats_frames_ ||
+                     (frames > 0 && last_stats_frames_ == 0) ||
+                     now - last_stats_pub_ >= kStatsInterval;
+    last_stats_frames_ = frames;
+    if (!due)
+        return;
+    last_stats_pub_ = now;
+
     Json::Value data;
     data["framerate"]  = completed_request->framerate;
     data["colorTemp"]  = info.colorTemp;
     data["focus"]      = info.focus;
-    data["frameCount"] = app_->GetEncoder()->getFrameCount();
+    data["frameCount"] = frames;
     data["bufferSize"] = app_->GetEncoder()->bufferSize();
     data["timestamp"]  = static_cast<Json::Int64>(epoch_ns);   // ← TOD ns
     redis_->publish(CHANNEL_STATS, data.toStyledString());
@@ -279,11 +307,6 @@ void CinePIController::process(CompletedRequestPtr &completed_request)
                            ? "timestamp_cam1"
                            : "timestamp_cam0";
     redis_->set(ts_key, std::to_string(epoch_ns));
-
-    /* ────────────────────────────────────────────────────────────── */
-    /*  3. Feed encoder with µs-since-epoch (for DNG time-code)      */
-    /* ────────────────────────────────────────────────────────────── */
-    app_->GetEncoder()->setWallClockTimestamp(epoch_ns / 1'000ULL); // µs
 
     /* ────────────────────────────────────────────────────────────── */
     /*  4. Keep last encoder BCD time-code in Redis                  */

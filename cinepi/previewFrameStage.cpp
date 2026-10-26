@@ -46,6 +46,7 @@
 #include "core/frame_info.hpp"
 #include "core/rpicam_app.hpp"
 #include "post_processing_stages/post_processing_stage.hpp"
+#include "preview_frame_bridge.hpp"
 
 #include <spdlog/spdlog.h>
 #include <spdlog/sinks/stdout_color_sinks.h>
@@ -331,6 +332,8 @@ bool previewFrameStage::Process(CompletedRequestPtr &completed_request)
 {
 	if (!stream_ || !hdr_ || !export_frames_)
 		return false;
+	if (!previewFrameDue(completed_request))
+		return false;
 
 	// Export the *clean* frame. Post-processing runs before the event loop
 	// hands the frame to the encoder and the display, so readers analysing
@@ -383,12 +386,31 @@ void previewFrameStage::Teardown()
 
 #include "preview_frame_bridge.hpp"
 
+#include <atomic>
+#include <cmath>
 #include <mutex>
 
 namespace
 {
 std::mutex g_bridge_mutex;
 previewFrameStage *g_bridge = nullptr;
+std::atomic<unsigned int> g_preview_every{1};
+}
+
+void previewSetRate(double sensor_fps, double max_fps)
+{
+	unsigned int every = 1;
+	// The small margin keeps a sensor rate that sits on the cap (30.0 vs
+	// 30) at every frame instead of flipping to every other.
+	if (max_fps > 0.0 && sensor_fps > 0.0)
+		every = std::max(1u, static_cast<unsigned int>(std::ceil(sensor_fps / max_fps - 1e-3)));
+	g_preview_every.store(every, std::memory_order_relaxed);
+}
+
+bool previewFrameDue(CompletedRequestPtr const &completed_request)
+{
+	unsigned int every = g_preview_every.load(std::memory_order_relaxed);
+	return every <= 1 || completed_request->sequence % every == 0;
 }
 
 static void unregisterBridge(previewFrameStage *stage)
