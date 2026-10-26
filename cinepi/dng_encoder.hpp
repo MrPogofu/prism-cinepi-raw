@@ -8,6 +8,7 @@
 #include <thread>
 #include <vector>
 #include <array>
+#include <map>
 #include <memory> // for std::shared_ptr
 #include <string>
 #include <atomic>
@@ -18,6 +19,7 @@
 
 #include "encoder/encoder.hpp"
 #include "raw_options.hpp"
+#include "cdng_codec.hpp"
 #include "cinepi_frameinfo.hpp"	
 
 
@@ -146,6 +148,26 @@ private:
     bool ccmp_linearize_{false};
     /* default rendering gain that lines a linearised clip up with the preview */
     double baseline_exposure_stops_{0.0};
+
+    /* Compressed CinemaDNG for this take, latched in setup_encoder() from
+     * the "compress" key: 0 uncompressed, 1 lossless, 3/5/7 lossy ratio. */
+    int take_compression_{0};
+    /* Lossy rate control: one quantiser scale shared by the encode workers,
+     * moved after each frame towards the take's byte budget, and remembered
+     * per ratio and ISO so the next take starts where this one settled. */
+    std::mutex rc_mtx_;
+    double rc_scale_{0.0};
+    std::map<std::pair<int, int>, double> rc_memory_;
+    int lossyScale(int iso);
+    void lossyUpdate(int iso, int usedScale, size_t bytes, size_t budget, uint64_t fn);
+    /* Huffman tables carried between frames (see cdng_codec.hpp). One
+     * worker at a time rebuilds them from its own frame; the rest code in a
+     * single pass with the current set. */
+    std::mutex tables_mtx_;
+    cdng::HuffTablesPtr tables_;
+    int tables_scale_{0};
+    uint64_t tables_frame_{0};
+    bool tables_building_{false};
 
     /* ──  Reusable encoded-buffer pool  ───────────────────── */
     std::vector<uint8_t *> buffer_pool_;

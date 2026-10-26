@@ -24,6 +24,7 @@ endif
 sources = [
   'cinepi_raw.cpp',
   'dng_encoder.cpp',
+  'cdng_codec.cpp',
   'sharedContextStage.cpp',
   'mjpegPreviewStage.cpp',
   'previewFrameStage.cpp',

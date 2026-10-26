@@ -1,0 +1,811 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
+/*
+ * cdng_codec.cpp - compressed CinemaDNG tile coding. See cdng_codec.hpp.
+ */
+
+#include "cdng_codec.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+namespace cdng
+{
+
+namespace
+{
+
+/* ── byte and bit output ─────────────────────────────────────────── */
+
+/* Marker segments: plain bytes, no stuffing. */
+struct ByteOut
+{
+	uint8_t *p, *end;
+	bool overflow = false;
+
+	void u8(uint8_t v)
+	{
+		if (p >= end) { overflow = true; return; }
+		*p++ = v;
+	}
+	void u16(uint16_t v) { u8(v >> 8); u8(v & 0xFF); }
+};
+
+/* Entropy-coded data: MSB first, a 0x00 stuffed after every 0xFF. Bits
+ * leave in 32-bit words; only a word containing 0xFF goes byte by byte. */
+class BitWriter
+{
+public:
+	/* the ByteOut must not be written directly until flush() */
+	explicit BitWriter(ByteOut &out) : out_(out) {}
+
+	/* n <= 32; bits must already be masked to n bits */
+	inline void put(uint32_t bits, int n)
+	{
+		acc_ = (acc_ << n) | bits;
+		nbits_ += n;
+		if (nbits_ >= 32)
+			flush32();
+	}
+
+	/* pad the last byte with 1 bits, as T.81 requires */
+	void flush()
+	{
+		const int pad = (8 - (nbits_ & 7)) & 7;
+		if (pad)
+			put((1u << pad) - 1u, pad);
+		while (nbits_ >= 8)
+		{
+			nbits_ -= 8;
+			byte(static_cast<uint8_t>(acc_ >> nbits_));
+		}
+		out_.p = p_;
+	}
+
+private:
+	inline void byte(uint8_t b)
+	{
+		if (p_ + 2 > out_.end) { out_.overflow = true; return; }
+		*p_++ = b;
+		if (b == 0xFF)
+			*p_++ = 0x00;
+	}
+
+	inline void flush32()
+	{
+		nbits_ -= 32;
+		const uint32_t w = static_cast<uint32_t>(acc_ >> nbits_);
+		const uint32_t inv = ~w;   /* a 0xFF byte in w is a zero byte here */
+		if (((inv - 0x01010101u) & ~inv & 0x80808080u) == 0 && p_ + 4 <= out_.end)
+		{
+			p_[0] = static_cast<uint8_t>(w >> 24);
+			p_[1] = static_cast<uint8_t>(w >> 16);
+			p_[2] = static_cast<uint8_t>(w >> 8);
+			p_[3] = static_cast<uint8_t>(w);
+			p_ += 4;
+		}
+		else
+		{
+			byte(static_cast<uint8_t>(w >> 24));
+			byte(static_cast<uint8_t>(w >> 16));
+			byte(static_cast<uint8_t>(w >> 8));
+			byte(static_cast<uint8_t>(w));
+		}
+	}
+
+	ByteOut &out_;
+	uint8_t *p_ = out_.p;
+	uint64_t acc_ = 0;
+	int nbits_ = 0;
+};
+
+inline int nbits(uint32_t a)
+{
+	return a ? 32 - __builtin_clz(a) : 0;
+}
+
+/* ── Huffman tables (T.81 Annex K.2) ─────────────────────────────── */
+
+struct Huff
+{
+	uint8_t bits[17] = {};    /* bits[l] = number of codes of length l */
+	uint8_t val[256] = {};
+	int nval = 0;
+	uint16_t code[256] = {};
+	uint8_t size[256] = {};
+};
+
+/* Optimal length-limited table from symbol frequencies, the way libjpeg's
+ * jpeg_gen_optimal_table() does it: a reserved symbol 256 keeps any code
+ * from being all ones, lengths over 16 are folded back, then the reserved
+ * code is dropped from the longest length. */
+void buildHuff(const uint32_t *freqIn, Huff &h)
+{
+	long freq[257];
+	int codesize[257] = {};
+	int others[257];
+	for (int i = 0; i < 256; i++)
+		freq[i] = freqIn[i];
+	freq[256] = 1;
+	std::fill(std::begin(others), std::end(others), -1);
+
+	for (;;)
+	{
+		int c1 = -1, c2 = -1;
+		long v = 1000000000L;
+		for (int i = 0; i <= 256; i++)
+			if (freq[i] && freq[i] <= v) { v = freq[i]; c1 = i; }
+		v = 1000000000L;
+		for (int i = 0; i <= 256; i++)
+			if (freq[i] && freq[i] <= v && i != c1) { v = freq[i]; c2 = i; }
+		if (c2 < 0)
+			break;
+
+		freq[c1] += freq[c2];
+		freq[c2] = 0;
+		codesize[c1]++;
+		while (others[c1] >= 0) { c1 = others[c1]; codesize[c1]++; }
+		others[c1] = c2;
+		codesize[c2]++;
+		while (others[c2] >= 0) { c2 = others[c2]; codesize[c2]++; }
+	}
+
+	int bits[33] = {};
+	for (int i = 0; i <= 256; i++)
+		if (codesize[i])
+			bits[codesize[i]]++;
+
+	for (int i = 32; i > 16; i--)
+		while (bits[i] > 0)
+		{
+			int j = i - 2;
+			while (bits[j] == 0)
+				j--;
+			bits[i] -= 2;
+			bits[i - 1]++;
+			bits[j + 1] += 2;
+			bits[j]--;
+		}
+	int i = 16;
+	while (bits[i] == 0)
+		i--;
+	bits[i]--;
+
+	h = Huff{};
+	for (int l = 1; l <= 16; l++)
+		h.bits[l] = static_cast<uint8_t>(bits[l]);
+	for (int l = 1; l <= 32; l++)
+		for (int s = 0; s < 256; s++)
+			if (codesize[s] == l)
+				h.val[h.nval++] = static_cast<uint8_t>(s);
+
+	/* canonical codes (T.81 Annex C) */
+	uint16_t code = 0;
+	int k = 0;
+	for (int l = 1; l <= 16; l++)
+	{
+		for (int n = 0; n < h.bits[l]; n++, k++)
+		{
+			h.code[h.val[k]] = code++;
+			h.size[h.val[k]] = static_cast<uint8_t>(l);
+		}
+		code <<= 1;
+	}
+}
+
+void writeDHT(ByteOut &o, uint8_t tcth, const Huff &h)
+{
+	o.u8(0xFF); o.u8(0xC4);
+	o.u16(static_cast<uint16_t>(2 + 1 + 16 + h.nval));
+	o.u8(tcth);
+	for (int l = 1; l <= 16; l++)
+		o.u8(h.bits[l]);
+	for (int k = 0; k < h.nval; k++)
+		o.u8(h.val[k]);
+}
+
+/* one Bayer row of a tile, column-padded by repeating the last valid sample */
+inline void loadRow(const Source &s, uint32_t x0, uint32_t y, uint32_t tw, uint32_t vw, uint16_t *dst)
+{
+	const uint16_t *src = reinterpret_cast<const uint16_t *>(s.data + static_cast<size_t>(y) * s.stride) + x0;
+	std::memcpy(dst, src, vw * sizeof(uint16_t));
+	for (uint32_t x = vw; x < tw; x++)
+		dst[x] = dst[vw - 1];
+}
+
+/* ── lossless tile ───────────────────────────────────────────────── */
+
+/* Huffman codes with each category's magnitude-bit count folded in, so a
+ * sample goes out in one put() without branching. */
+struct LosslessCodes
+{
+	uint32_t code[2][17];
+	uint8_t len[2][17];
+	uint8_t extra[17];
+
+	explicit LosslessCodes(const Huff *h)
+	{
+		for (int k = 0; k <= 16; k++)
+			extra[k] = static_cast<uint8_t>(k == 16 ? 0 : k);   /* category 16 has no extra bits */
+		for (int c = 0; c < 2; c++)
+			for (int k = 0; k <= 16; k++)
+			{
+				code[c][k] = static_cast<uint32_t>(h[c].code[k]) << extra[k];
+				len[c][k] = static_cast<uint8_t>(h[c].size[k] + extra[k]);
+			}
+	}
+};
+
+/* T.81 predictor 1 per component. Component 0 is the tile's even columns,
+ * component 1 the odd ones, so a sample's left neighbour is two columns
+ * back; the first pair predicts from the row above (or 2^(P-1) on row 0). */
+inline void predictRow(const uint16_t *cur, const uint16_t *prev, bool first, unsigned bits, uint32_t tw,
+					   int16_t *d)
+{
+	const int p0 = first ? 1 << (bits - 1) : prev[0];
+	const int p1 = first ? 1 << (bits - 1) : prev[1];
+	d[0] = static_cast<int16_t>(cur[0] - p0);
+	d[1] = static_cast<int16_t>(cur[1] - p1);
+	for (uint32_t x = 2; x < tw; x++)
+		d[x] = static_cast<int16_t>(cur[x] - cur[x - 2]);
+}
+
+inline void emitRow(BitWriter &bw, const int16_t *d, uint32_t tw, const LosslessCodes &t)
+{
+	for (uint32_t x = 0; x < tw; x += 2)
+		for (int c = 0; c < 2; c++)
+		{
+			const int v = d[x + c];
+			const int k = nbits(static_cast<uint32_t>(std::abs(v)));
+			const int e = t.extra[k];
+			const uint32_t mag = static_cast<uint32_t>(v + (v >> 31)) & ((1u << e) - 1u);  /* v, or v-1 if negative */
+			bw.put(t.code[c][k] | mag, t.len[c][k]);
+		}
+}
+
+/* use: carried tables (one pass); otherwise the tile's own statistics pick
+ * the tables (two passes) and, if build is given, they are also returned
+ * for later frames. Every category is seeded, so carried tables can code
+ * anything a later frame throws at them. */
+void losslessTile(const Source &s, unsigned bits, uint32_t x0, uint32_t y0, uint32_t tw, uint32_t th, ByteOut &o,
+				  const Huff *use, Huff *build)
+{
+	/* thread_local with a constructor costs a TLS wrapper call per use;
+	 * bind plain references once per tile */
+	thread_local std::vector<int16_t> diffTls;
+	thread_local std::vector<uint16_t> rowATls, rowBTls, rowDiffTls;
+	std::vector<int16_t> &diff = diffTls;
+	std::vector<uint16_t> &rowA = rowATls, &rowB = rowBTls;
+	rowA.resize(tw);
+	rowB.resize(tw);
+
+	const unsigned shift = 16 - bits;
+	const uint32_t vw = std::min(tw, s.width - x0);
+	const uint32_t vh = std::min(th, s.height - y0);
+	auto loadShifted = [&](uint32_t y, uint16_t *dst)
+	{
+		loadRow(s, x0, y0 + std::min(y, vh - 1), tw, vw, dst);
+		if (shift)
+			for (uint32_t x = 0; x < tw; x++)
+				dst[x] >>= shift;
+	};
+
+	Huff own[2];
+	const Huff *h = use;
+	if (!use)
+	{
+		diff.resize(static_cast<size_t>(tw) * th);
+		uint32_t freq[2][256] = {};
+		for (int c = 0; c < 2; c++)
+			for (int k = 0; k <= 16; k++)
+				freq[c][k] = 1;
+
+		uint16_t *cur = rowA.data(), *prev = rowB.data();
+		for (uint32_t y = 0; y < th; y++)
+		{
+			loadShifted(y, cur);
+			int16_t *d = diff.data() + static_cast<size_t>(y) * tw;
+			predictRow(cur, prev, y == 0, bits, tw, d);
+			for (uint32_t x = 0; x < tw; x += 2)
+			{
+				freq[0][nbits(std::abs(static_cast<int>(d[x])))]++;
+				freq[1][nbits(std::abs(static_cast<int>(d[x + 1])))]++;
+			}
+			std::swap(cur, prev);
+		}
+		buildHuff(freq[0], own[0]);
+		buildHuff(freq[1], own[1]);
+		if (build)
+		{
+			build[0] = own[0];
+			build[1] = own[1];
+		}
+		h = own;
+	}
+
+	/* headers */
+	o.u8(0xFF); o.u8(0xD8);                                     /* SOI */
+	o.u8(0xFF); o.u8(0xC3); o.u16(14);                          /* SOF3 */
+	o.u8(static_cast<uint8_t>(bits));
+	o.u16(static_cast<uint16_t>(th));
+	o.u16(static_cast<uint16_t>(tw / 2));
+	o.u8(2);
+	o.u8(1); o.u8(0x11); o.u8(0);
+	o.u8(2); o.u8(0x11); o.u8(0);
+	writeDHT(o, 0x00, h[0]);
+	writeDHT(o, 0x01, h[1]);
+	o.u8(0xFF); o.u8(0xDA); o.u16(10);                          /* SOS */
+	o.u8(2);
+	o.u8(1); o.u8(0x00);
+	o.u8(2); o.u8(0x10);
+	o.u8(1); o.u8(0); o.u8(0);                                  /* Ss=1 (predictor), Se, AhAl */
+
+	const LosslessCodes codes(h);
+	{
+		BitWriter bw(o);
+		if (use)
+		{
+			/* one pass: predict a row and code it straight away */
+			std::vector<uint16_t> &rowDiffU = rowDiffTls;
+			rowDiffU.resize(tw);
+			int16_t *rowDiff = reinterpret_cast<int16_t *>(rowDiffU.data());
+			uint16_t *cur = rowA.data(), *prev = rowB.data();
+			for (uint32_t y = 0; y < th && !o.overflow; y++)
+			{
+				loadShifted(y, cur);
+				predictRow(cur, prev, y == 0, bits, tw, rowDiff);
+				emitRow(bw, rowDiff, tw, codes);
+				std::swap(cur, prev);
+			}
+		}
+		else
+			for (uint32_t y = 0; y < th && !o.overflow; y++)
+				emitRow(bw, diff.data() + static_cast<size_t>(y) * tw, tw, codes);
+		bw.flush();
+	}
+	o.u8(0xFF); o.u8(0xD9);                                     /* EOI */
+}
+
+/* ── lossy tile ──────────────────────────────────────────────────── */
+
+const int kNatural[64] = {
+	0,  1,  8,  16, 9,  2,  3,  10, 17, 24, 32, 25, 18, 11, 4,  5,
+	12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6,  7,  14, 21, 28,
+	35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+	58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+};
+
+/* The 2013 BMPCC CFA table with its high-frequency ramp square-rooted and
+ * a DC step of 3 (a coarse DC step lets the four colours of a 16x16 area
+ * disagree, which tints the block). Natural (row-major) order. */
+const uint16_t kBaseQ[64] = {
+	3,  6,  6,  7,  8,  10, 11, 13,
+	6,  7,  6,  7,  8,  9,  10, 11,
+	6,  6,  8,  8,  9,  10, 11, 12,
+	7,  7,  8,  9,  10, 11, 12, 13,
+	8,  8,  9,  10, 12, 13, 14, 15,
+	10, 9,  10, 11, 13, 14, 15, 17,
+	11, 10, 11, 12, 14, 15, 17, 19,
+	13, 11, 12, 13, 15, 17, 19, 19,
+};
+
+const float kAanScale[8] = {
+	1.0f, 1.387039845f, 1.306562965f, 1.175875602f,
+	1.0f, 0.785694958f, 0.541196100f, 0.275899379f,
+};
+
+/* One AAN pass (libjpeg jfdctflt) down the columns of an 8x8 block: every
+ * statement works on a whole row of 8 lanes, so the compiler turns it into
+ * NEON. Running it, transposing, and running it again gives the 2-D DCT
+ * transposed: out[u][v] holds coefficient (v, u), times
+ * 8 * kAanScale[u] * kAanScale[v]; the quantiser folds that back out. */
+inline void aanColumns(float (&r)[8][8])
+{
+	for (int j = 0; j < 8; j++)
+	{
+		const float tmp0 = r[0][j] + r[7][j], tmp7 = r[0][j] - r[7][j];
+		const float tmp1 = r[1][j] + r[6][j], tmp6 = r[1][j] - r[6][j];
+		const float tmp2 = r[2][j] + r[5][j], tmp5 = r[2][j] - r[5][j];
+		const float tmp3 = r[3][j] + r[4][j], tmp4 = r[3][j] - r[4][j];
+
+		const float tmp10 = tmp0 + tmp3, tmp13 = tmp0 - tmp3;
+		const float tmp11 = tmp1 + tmp2, tmp12 = tmp1 - tmp2;
+		r[0][j] = tmp10 + tmp11;
+		r[4][j] = tmp10 - tmp11;
+		const float z1 = (tmp12 + tmp13) * 0.707106781f;
+		r[2][j] = tmp13 + z1;
+		r[6][j] = tmp13 - z1;
+
+		const float o10 = tmp4 + tmp5, o11 = tmp5 + tmp6, o12 = tmp6 + tmp7;
+		const float z5 = (o10 - o12) * 0.382683433f;
+		const float z2 = 0.541196100f * o10 + z5;
+		const float z4 = 1.306562965f * o12 + z5;
+		const float z3 = o11 * 0.707106781f;
+		const float z11 = tmp7 + z3, z13 = tmp7 - z3;
+		r[5][j] = z13 + z2;
+		r[3][j] = z13 - z2;
+		r[1][j] = z11 + z4;
+		r[7][j] = z11 - z4;
+	}
+}
+
+inline void transpose8(float (&r)[8][8])
+{
+	for (int i = 0; i < 8; i++)
+		for (int j = i + 1; j < 8; j++)
+			std::swap(r[i][j], r[j][i]);
+}
+
+/* DCT, quantise and zigzag one 8x8 block of a component plane. mask gets
+ * bit k set for every nonzero zigzag coefficient k. */
+inline void dctQuantBlock(const int16_t *src, uint32_t stride, const float *recipT, const int *zigzagT,
+						  int16_t *zz, uint64_t &mask)
+{
+	float blk[8][8];
+	for (int r = 0; r < 8; r++)
+		for (int k = 0; k < 8; k++)
+			blk[r][k] = src[r * stride + k];
+	aanColumns(blk);
+	transpose8(blk);
+	aanColumns(blk);
+
+	/* round half away from zero, branch-free so it vectorises */
+	int16_t qf[64];
+	const float *flat = &blk[0][0];
+	for (int f = 0; f < 64; f++)
+	{
+		const float v = flat[f] * recipT[f];
+		const int q = static_cast<int>(v + std::copysign(0.5f, v));
+		qf[f] = static_cast<int16_t>(std::min(std::max(q, -16383), 16383));  /* 12-bit JPEG: AC size <= 14 */
+	}
+	uint64_t m = 0;
+	for (int k = 0; k < 64; k++)
+	{
+		zz[k] = qf[zigzagT[k]];
+		m |= static_cast<uint64_t>(zz[k] != 0) << k;
+	}
+	mask = m;
+}
+
+inline void countBlock(const int16_t *zz, uint64_t mask, int &prevDc, uint32_t *dcFreq, uint32_t *acFreq)
+{
+	dcFreq[nbits(std::abs(zz[0] - prevDc))]++;
+	prevDc = zz[0];
+	/* walk only the nonzero AC coefficients */
+	uint64_t m = mask & ~1ull;
+	int last = 0;
+	while (m)
+	{
+		const int k = __builtin_ctzll(m);
+		m &= m - 1;
+		int run = k - last - 1;
+		for (; run > 15; run -= 16)
+			acFreq[0xF0]++;
+		acFreq[(run << 4) | nbits(std::abs(zz[k]))]++;
+		last = k;
+	}
+	if (last != 63)
+		acFreq[0x00]++;
+}
+
+inline void emitBlock(BitWriter &bw, const int16_t *zz, uint64_t mask, int &prevDc, const Huff &D, const Huff &A)
+{
+	const int diff = zz[0] - prevDc;
+	prevDc = zz[0];
+	int k = nbits(std::abs(diff));
+	const uint32_t dmag = static_cast<uint32_t>(diff + (diff >> 31)) & ((1u << k) - 1u);
+	bw.put((static_cast<uint32_t>(D.code[k]) << k) | dmag, D.size[k] + k);
+
+	uint64_t m = mask & ~1ull;
+	int last = 0;
+	while (m)
+	{
+		const int i = __builtin_ctzll(m);
+		m &= m - 1;
+		int run = i - last - 1;
+		for (; run > 15; run -= 16)
+			bw.put(A.code[0xF0], A.size[0xF0]);
+		const int v = zz[i];
+		k = nbits(std::abs(v));
+		const int sym = (run << 4) | k;
+		const uint32_t mag = static_cast<uint32_t>(v + (v >> 31)) & ((1u << k) - 1u);
+		bw.put((static_cast<uint32_t>(A.code[sym]) << k) | mag, A.size[sym] + k);
+		last = i;
+	}
+	if (last != 63)
+		bw.put(A.code[0x00], A.size[0x00]);
+}
+
+struct LossyHuff
+{
+	Huff dc[2], ac[2];
+};
+
+/* use / build: as losslessTile(). Tables built for carrying are seeded with
+ * every DC category and every AC run/size, EOB and ZRL. */
+void lossyTile(const Source &s, const LogCurve &curve, const uint16_t *Q, const float *recip, uint32_t x0,
+			   uint32_t y0, uint32_t tw, uint32_t th, ByteOut &o, const LossyHuff *use, LossyHuff *build)
+{
+	const uint32_t hw = tw / 2, h = th / 2;
+	const uint32_t bw = tw / 8, bh = h / 8, nblk = bw * bh;
+	const uint32_t vw = std::min(tw, s.width - x0);
+	const uint32_t vh = std::min(th, s.height - y0);
+
+	/* bound once per tile, see losslessTile() */
+	thread_local std::vector<int16_t> planeTls[2];
+	thread_local std::vector<int16_t> coefTls[2];
+	thread_local std::vector<uint64_t> nzMaskTls[2];   /* bit k: zigzag coefficient k is nonzero */
+	thread_local std::vector<uint16_t> rowATls, rowBTls;
+	std::vector<int16_t> (&plane)[2] = planeTls;
+	std::vector<int16_t> (&coef)[2] = coefTls;
+	std::vector<uint64_t> (&nzMask)[2] = nzMaskTls;
+	std::vector<uint16_t> &rowA = rowATls, &rowB = rowBTls;
+	rowA.resize(tw);
+	rowB.resize(tw);
+	for (int c = 0; c < 2; c++)
+		plane[c].resize(static_cast<size_t>(tw) * h);
+
+	/* Blackmagic's split-row layout: component c holds column parity c; its
+	 * left half is the even Bayer rows and its right half the odd ones, so
+	 * each component row carries two Bayer rows of one colour pair. */
+	for (uint32_t j = 0; j < h; j++)
+	{
+		loadRow(s, x0, y0 + std::min(2 * j, vh - 1), tw, vw, rowA.data());
+		loadRow(s, x0, y0 + std::min(2 * j + 1, vh - 1), tw, vw, rowB.data());
+		int16_t *c0 = plane[0].data() + static_cast<size_t>(j) * tw;
+		int16_t *c1 = plane[1].data() + static_cast<size_t>(j) * tw;
+		for (uint32_t x = 0; x < hw; x++)
+		{
+			c0[x] = static_cast<int16_t>(curve.fwd[rowA[2 * x] >> 4] - 2048);
+			c1[x] = static_cast<int16_t>(curve.fwd[rowA[2 * x + 1] >> 4] - 2048);
+			c0[hw + x] = static_cast<int16_t>(curve.fwd[rowB[2 * x] >> 4] - 2048);
+			c1[hw + x] = static_cast<int16_t>(curve.fwd[rowB[2 * x + 1] >> 4] - 2048);
+		}
+	}
+
+	/* the DCT leaves its output transposed (see aanColumns): flat index
+	 * u*8+v holds natural coefficient v*8+u */
+	float recipT[64];
+	int zigzagT[64];
+	for (int f = 0; f < 64; f++)
+		recipT[f] = recip[(f % 8) * 8 + f / 8];
+	for (int k = 0; k < 64; k++)
+		zigzagT[k] = (kNatural[k] % 8) * 8 + kNatural[k] / 8;
+
+	auto blockSrc = [&](int c, uint32_t b)
+	{ return plane[c].data() + static_cast<size_t>(b / bw) * 8 * tw + (b % bw) * 8; };
+
+	LossyHuff own;
+	const LossyHuff *t = use;
+	if (!use)
+	{
+		uint32_t dcFreq[2][256] = {}, acFreq[2][256] = {};
+		if (build)
+			for (int c = 0; c < 2; c++)
+			{
+				for (int k = 0; k <= 15; k++)
+					dcFreq[c][k] = 1;
+				acFreq[c][0x00] = acFreq[c][0xF0] = 1;
+				for (int r = 0; r < 16; r++)
+					for (int sz = 1; sz <= 14; sz++)
+						acFreq[c][(r << 4) | sz] = 1;
+			}
+		for (int c = 0; c < 2; c++)
+		{
+			coef[c].resize(static_cast<size_t>(nblk) * 64);
+			nzMask[c].resize(nblk);
+			int16_t *coefC = coef[c].data();
+			uint64_t *maskC = nzMask[c].data();
+			int prevDc = 0;
+			for (uint32_t b = 0; b < nblk; b++)
+			{
+				int16_t *zz = coefC + static_cast<size_t>(b) * 64;
+				dctQuantBlock(blockSrc(c, b), tw, recipT, zigzagT, zz, maskC[b]);
+				countBlock(zz, maskC[b], prevDc, dcFreq[c], acFreq[c]);
+			}
+			buildHuff(dcFreq[c], own.dc[c]);
+			buildHuff(acFreq[c], own.ac[c]);
+		}
+		if (build)
+			*build = own;
+		t = &own;
+	}
+
+	o.u8(0xFF); o.u8(0xD8);                                     /* SOI */
+	o.u8(0xFF); o.u8(0xDB); o.u16(2 + 1 + 128);                 /* DQT, 16-bit */
+	o.u8(0x10);
+	for (int k = 0; k < 64; k++)
+		o.u16(Q[kNatural[k]]);
+	writeDHT(o, 0x00, t->dc[0]);
+	writeDHT(o, 0x10, t->ac[0]);
+	writeDHT(o, 0x01, t->dc[1]);
+	writeDHT(o, 0x11, t->ac[1]);
+	o.u8(0xFF); o.u8(0xC1); o.u16(14);                          /* SOF1 */
+	o.u8(12);
+	o.u16(static_cast<uint16_t>(h));
+	o.u16(static_cast<uint16_t>(tw));
+	o.u8(2);
+	o.u8(0); o.u8(0x11); o.u8(0);
+	o.u8(1); o.u8(0x11); o.u8(0);
+
+	for (int c = 0; c < 2 && !o.overflow; c++)
+	{
+		o.u8(0xFF); o.u8(0xDA); o.u16(8);                       /* SOS, one component */
+		o.u8(1);
+		o.u8(static_cast<uint8_t>(c));
+		o.u8(static_cast<uint8_t>(c ? 0x11 : 0x00));
+		o.u8(0); o.u8(63); o.u8(0);
+
+		BitWriter bwr(o);
+		int prevDc = 0;
+		if (use)
+		{
+			/* one pass: transform a block and code it straight away */
+			int16_t zz[64];
+			uint64_t mask;
+			for (uint32_t b = 0; b < nblk && !o.overflow; b++)
+			{
+				dctQuantBlock(blockSrc(c, b), tw, recipT, zigzagT, zz, mask);
+				emitBlock(bwr, zz, mask, prevDc, t->dc[c], t->ac[c]);
+			}
+		}
+		else
+			for (uint32_t b = 0; b < nblk && !o.overflow; b++)
+				emitBlock(bwr, coef[c].data() + static_cast<size_t>(b) * 64, nzMask[c][b], prevDc, t->dc[c],
+						  t->ac[c]);
+		bwr.flush();
+	}
+	o.u8(0xFF); o.u8(0xD9);                                     /* EOI */
+}
+
+uint32_t largestLegalTile(uint32_t n, uint32_t preferred)
+{
+	const uint32_t cap = preferred - preferred % 16;
+	return n <= cap ? (n + 15) & ~15u : cap;
+}
+
+template <typename Fn>
+bool forEachTile(const Source &src, uint8_t *out, uint8_t *out_end, Tiles &tiles, Fn &&encodeTile)
+{
+	const TileGrid g = tileGrid(src.width, src.height);
+	tiles.offsets.assign(g.count(), 0);
+	tiles.bytes.assign(g.count(), 0);
+	ByteOut o{ out, out_end };
+	for (uint32_t ty = 0; ty < g.down; ty++)
+		for (uint32_t tx = 0; tx < g.across; tx++)
+		{
+			const uint32_t i = ty * g.across + tx;
+			uint8_t *start = o.p;
+			encodeTile(i, tx * g.tw, ty * g.th, g.tw, g.th, o);
+			if (o.overflow)
+				return false;
+			tiles.offsets[i] = static_cast<uint32_t>(start - out);
+			tiles.bytes[i] = static_cast<uint32_t>(o.p - start);
+		}
+	tiles.total = static_cast<size_t>(o.p - out);
+	return true;
+}
+
+} // namespace
+
+TileGrid tileGrid(uint32_t width, uint32_t height)
+{
+	TileGrid g;
+	g.tw = largestLegalTile(width, 960);
+	g.th = largestLegalTile(height, 720);
+	g.across = (width + g.tw - 1) / g.tw;
+	g.down = (height + g.th - 1) / g.th;
+	return g;
+}
+
+struct HuffTables
+{
+	std::vector<Huff> lossless;       /* 2 per tile */
+	std::vector<LossyHuff> lossy;     /* 1 per tile */
+};
+
+bool encodeLossless(const Source &src, unsigned bits, uint8_t *out, uint8_t *out_end, Tiles &tiles,
+					const HuffTables *use, HuffTablesPtr *build)
+{
+	if (bits < 8 || bits > 16 || src.width < 2 || src.height < 1)
+		return false;
+	const uint32_t n = tileGrid(src.width, src.height).count();
+	if (use && use->lossless.size() != 2 * n)
+		use = nullptr;
+	std::shared_ptr<HuffTables> fresh;
+	if (!use && build)
+	{
+		fresh = std::make_shared<HuffTables>();
+		fresh->lossless.resize(2 * n);
+	}
+	const bool ok = forEachTile(src, out, out_end, tiles,
+								[&](uint32_t i, uint32_t x0, uint32_t y0, uint32_t tw, uint32_t th, ByteOut &o)
+								{
+									losslessTile(src, bits, x0, y0, tw, th, o,
+												 use ? &use->lossless[2 * i] : nullptr,
+												 fresh ? &fresh->lossless[2 * i] : nullptr);
+								});
+	if (ok && fresh)
+		*build = fresh;
+	return ok;
+}
+
+double gpLogK(double iso, bool clearHdr)
+{
+	if (clearHdr)
+		return 30.0;
+	const double lg = std::log2(std::clamp(iso, 100.0, 800.0) / 100.0);
+	return lg <= 2.0 ? 30.0 * std::pow(3.0 / 30.0, lg / 2.0) : 3.0 * std::pow(1.0 / 3.0, lg - 2.0);
+}
+
+void buildLogCurve(LogCurve &curve, double K, const uint16_t *linear, double black, double white)
+{
+	constexpr double kWorkingMax = 4094.0;  /* code of white; 4095 is headroom */
+	constexpr double kBelowBlack = 24.0;    /* codes kept for signal below black */
+	const double span = kWorkingMax - kBelowBlack;
+	const double lnK = K > 0 ? std::log1p(K) : 1.0;
+	const double slope0 = K > 0 ? K / lnK : 1.0;  /* F'(0): the toe continues linearly */
+
+	curve.K = K;
+	for (int i = 0; i < 4096; i++)
+	{
+		const double L = linear ? linear[i] : i;
+		const double u = (L - black) / (white - black);
+		double code;
+		if (u >= 0)
+		{
+			const double uc = std::min(u, 1.0);
+			code = kBelowBlack + (K > 0 ? std::log1p(K * uc) / lnK : uc) * span;
+		}
+		else
+			code = kBelowBlack + u * slope0 * span;
+		curve.fwd[i] = static_cast<uint16_t>(std::clamp(std::lround(code), 0L, 4095L));
+	}
+
+	auto lin = [&](int c)
+	{
+		const double y = (c - kBelowBlack) / span;
+		if (c < kBelowBlack)
+			return y / slope0;
+		return K > 0 ? std::expm1(y * lnK) / K : y;
+	};
+	const double lin0 = lin(0);      /* negative: the deepest code below black */
+	const double P = std::ceil(-lin0 * 65535.0 / (1.0 - lin0));
+	curve.pedestal = static_cast<uint16_t>(P);
+	for (int c = 0; c < 4096; c++)
+		curve.inv[c] = static_cast<uint16_t>(std::clamp(std::lround(P + lin(c) * (65535.0 - P)), 0L, 65535L));
+}
+
+bool encodeLossy(const Source &src, const LogCurve &curve, int scale, uint8_t *out, uint8_t *out_end,
+				 Tiles &tiles, const HuffTables *use, HuffTablesPtr *build)
+{
+	if (src.width < 16 || src.height < 16)
+		return false;
+	uint16_t Q[64];
+	float recip[64];
+	for (int n = 0; n < 64; n++)
+	{
+		Q[n] = static_cast<uint16_t>(std::clamp((kBaseQ[n] * scale + 50) / 100, 1, 65535));
+		recip[n] = 1.0f / (Q[n] * kAanScale[n / 8] * kAanScale[n % 8] * 8.0f);
+	}
+	const uint32_t n = tileGrid(src.width, src.height).count();
+	if (use && use->lossy.size() != n)
+		use = nullptr;
+	std::shared_ptr<HuffTables> fresh;
+	if (!use && build)
+	{
+		fresh = std::make_shared<HuffTables>();
+		fresh->lossy.resize(n);
+	}
+	const bool ok = forEachTile(src, out, out_end, tiles,
+								[&](uint32_t i, uint32_t x0, uint32_t y0, uint32_t tw, uint32_t th, ByteOut &o)
+								{
+									lossyTile(src, curve, Q, recip, x0, y0, tw, th, o,
+											  use ? &use->lossy[i] : nullptr, fresh ? &fresh->lossy[i] : nullptr);
+								});
+	if (ok && fresh)
+		*build = fresh;
+	return ok;
+}
+
+} // namespace cdng

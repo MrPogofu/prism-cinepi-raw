@@ -26,7 +26,8 @@
  
  #include "dng_encoder.hpp"        
  #include "utils.hpp"               
- #include "ifd_builder.hpp"         
+ #include "ifd_builder.hpp"
+ #include "cdng_codec.hpp"
  
  #include <sys/mman.h>              
  #include <sys/types.h>
@@ -726,7 +727,37 @@ void DngEncoder::setup_encoder(const libcamera::StreamConfiguration &cfg,
     dng_info.software   = "Libcamera;cinepi-raw";
     dng_info.ucm        = options_->ucm.value_or("CinePi");
     dng_info.serial     = getHwId();
-    dng_info.compression = COMPRESSION_NONE;
+    dng_info.compression = COMPRESSION_NONE;   /* thumbnail; the raw image may be tiled */
+
+    /* ──  Compressed CinemaDNG for this take  ─────────────────── */
+    /* The tile codecs read unpacked, MSB-justified 16-bit containers. The
+     * lossy rungs code a 12-bit curve, so they need a <= 12-bit source; a
+     * 16-bit mode asked for lossy is stored lossless instead. */
+    {
+        const int want = options_->compression;
+        int mode = (want == 1 || want == 3 || want == 5 || want == 7) ? want : 0;
+        if (mode && (bf.bits != 16 || mono_))
+            mode = 0;
+        if (mode > 1 && !(write12bit_ || write10bit_))
+            mode = 1;
+        if (mode != take_compression_ || mode > 1)
+        {
+            std::lock_guard<std::mutex> lk(rc_mtx_);
+            rc_scale_ = 0.0;      /* reseed from rc_memory_ on the first frame */
+        }
+        take_compression_ = mode;
+        {
+            std::lock_guard<std::mutex> lk(tables_mtx_);
+            tables_.reset();              /* a take builds its own tables */
+            tables_building_ = false;
+        }
+        if (mode == 1)
+            console->info("Compression: lossless CinemaDNG ({}-bit LJ92 tiles)", dng_info.bits);
+        else if (mode)
+            console->info("Compression: lossy CinemaDNG {}:1 (12-bit DCT tiles)", mode);
+        else if (want)
+            console->warn("Compression {} not available for this mode; recording uncompressed", want);
+    }
 
     /* ────────────────────────────────────────────────────────── */
     /*  Dynamic RAM limit: 90 % of current MemAvailable          */
@@ -825,10 +856,159 @@ size_t DngEncoder::dng_save([[maybe_unused]] int                /*thread_num*/,
     }
     const uint32_t thumbSize = buf.offset - thumbOff;
 
-    /* 2. Raw image copy (packing if 12-bit) ----------------------- */
+    /* ──  2a.  Per-channel black level (stored-sample scale)  ─── */
+    uint16_t black[4] {};
+    auto ord = bayer_formats.find(info.pixel_format)->second.order;
+    if (auto bl = metadata.get(controls::SensorBlackLevels); bl && bl->size() >= 4)
+    {
+        for (int i = 0; i < 4; ++i)
+        {
+            /* map Bayer order→R,G1,G2,B */
+            int c = ord[i] == 0 ? 0 :
+                    ord[i] == 2 ? 3 :
+                    1 + (i & 1);
+            black[c] = static_cast<uint16_t>((*bl)[i] *
+                                             dng_info.white / 65535.f + 0.5f);
+        }
+    }
+    else
+        std::fill(std::begin(black), std::end(black), 256);
+
+    /* ──  2b.  ClearHDR CCMP linearisation (see the IFD below)  ── */
+    std::vector<uint16_t> linTable;
+    if (ccmp_linearize_)
+    {
+        /* the knees cinepi-raw actually programmed into the sensor */
+        const double Knee1 = options_->ccmp_knee[0];
+        const double Knee2 = options_->ccmp_knee[1];
+        constexpr double Slope1 = 64.0, Slope2 = 16.0;     /* expansion factors      */
+        const double codeKnee2 = Knee1 + (Knee2 - Knee1) / Slope1;   /* 671.875 */
+        /*
+         * Use the 12-bit per-channel black computed above, not
+         * dng_info.black_levels[], which is still in the 16-bit container
+         * domain at this point. The table is shared by all four CFA
+         * channels, and the sensor companded against a single internal
+         * black, so one value is the right thing to key off.
+         */
+        const double blk = black[0];
+
+        linTable.resize(1u << dng_info.bits);
+        for (size_t c = 0; c < linTable.size(); ++c)
+        {
+            const double v = static_cast<double>(c) - blk;
+            double lin;
+            if (v < Knee1)            lin = v;
+            else if (v < codeKnee2)   lin = Knee1 + (v - Knee1) * Slope1;
+            else                      lin = Knee2 + (v - codeKnee2) * Slope2;
+
+            linTable[c] = static_cast<uint16_t>(std::clamp(blk + lin, 0.0, 65535.0));
+        }
+    }
+
+    /* 2c. Raw image ---------------------------------------------- */
     const uint32_t rawOff = buf.offset;
 
-    if (write10bit_)          /* source 16-bit left-aligned, emit packed 10-bit */
+    /*
+     * Compressed CinemaDNG: one JPEG stream per tile, written straight into
+     * the frame buffer. Space for the IFDs (the lossy LinearizationTable is
+     * 8 KB) is kept back; a frame that would not fit, which only pathological
+     * content could cause, falls back to the uncompressed path below.
+     */
+    constexpr uint32_t kIfdReserve = 256 * 1024;
+    cdng::Tiles tiles;
+    bool tiled = false;
+    bool lossy = false;
+    uint16_t storedBits = dng_info.bits;
+    thread_local cdng::LogCurve curve;
+
+    if (take_compression_ && buf.totalSize > rawOff + kIfdReserve)
+    {
+        const cdng::Source src{ raw, info.stride, info.width, info.height };
+        uint8_t *out = buf.buffer + rawOff;
+        uint8_t *outEnd = buf.buffer + buf.totalSize - kIfdReserve;
+
+        /* Carried Huffman tables: rebuild at the start of a take, every 48
+         * frames so they follow the scene, and (lossy) when the quantiser
+         * has moved far from the scale they were built at. Only one worker
+         * rebuilds; a worker that finds no tables yet uses its own. */
+        auto takeTables = [&](int scale, cdng::HuffTablesPtr &use) -> bool
+        {
+            std::lock_guard<std::mutex> lk(tables_mtx_);
+            const bool stale = !tables_ || fn >= tables_frame_ + 48 ||
+                               (scale && (scale * 10 > tables_scale_ * 14 || scale * 14 < tables_scale_ * 10));
+            if (stale && !tables_building_)
+            {
+                tables_building_ = true;
+                return true;
+            }
+            use = tables_;
+            return false;
+        };
+        auto publishTables = [&](bool ok, int scale, cdng::HuffTablesPtr fresh)
+        {
+            std::lock_guard<std::mutex> lk(tables_mtx_);
+            if (ok && fresh)
+            {
+                tables_ = std::move(fresh);
+                tables_scale_ = scale;
+                tables_frame_ = fn;
+            }
+            tables_building_ = false;
+        };
+
+        if (take_compression_ == 1)
+        {
+            cdng::HuffTablesPtr use, fresh;
+            const bool build = takeTables(0, use);
+            tiled = cdng::encodeLossless(src, dng_info.bits, out, outEnd, tiles, use.get(),
+                                         build ? &fresh : nullptr);
+            if (build)
+                publishTables(tiled, 0, std::move(fresh));
+        }
+        else
+        {
+            const int iso = static_cast<int>(std::lround(
+                metadata.get(controls::AnalogueGain).value_or(1.f) * 100.f));
+            const double K = cdng::gpLogK(iso, ccmp_linearize_);
+            /* the curve reads u16 >> 4: black on the 12-bit scale */
+            const double toCode12 = 4096.0 / (dng_info.white + 1.0);
+            const double blk12 = (black[0] + black[1] + black[2] + black[3]) / 4.0 * toCode12;
+            if (ccmp_linearize_)
+                cdng::buildLogCurve(curve, K, linTable.data(), black[0], linTable.back());
+            else
+                cdng::buildLogCurve(curve, K, nullptr, blk12, 4095.0);
+
+            const int scale = lossyScale(iso);
+            cdng::HuffTablesPtr use, fresh;
+            const bool build = takeTables(scale, use);
+            tiled = cdng::encodeLossy(src, curve, scale, out, outEnd, tiles, use.get(),
+                                      build ? &fresh : nullptr);
+            if (build)
+                publishTables(tiled, scale, std::move(fresh));
+            if (tiled)
+            {
+                const size_t budget = static_cast<size_t>(
+                    static_cast<double>(info.width) * info.height * 1.5 / take_compression_);
+                lossyUpdate(iso, scale, tiles.total, budget, fn);
+                lossy = true;
+                storedBits = 12;
+            }
+        }
+
+        if (tiled)
+        {
+            buf.offset += static_cast<uint32_t>(tiles.total);
+            buf.usedSize = std::max(buf.usedSize, buf.offset);
+        }
+        else
+            console->warn("Frame {}: compressed tiles did not fit, stored uncompressed", fn);
+    }
+
+    if (tiled)
+    {
+        /* already written above */
+    }
+    else if (write10bit_)     /* source 16-bit left-aligned, emit packed 10-bit */
     {
         const uint32_t rowPacked = (info.width * 10 + 7) / 8;
         std::vector<uint8_t>  rowBuf(rowPacked);
@@ -913,24 +1093,6 @@ size_t DngEncoder::dng_save([[maybe_unused]] int                /*thread_num*/,
     const uint32_t rawSize = buf.offset - rawOff;
 
 
-
-    /* ──  3.  Per-channel black-level  ────────────────────────── */
-    uint16_t black[4] {};
-    auto ord = bayer_formats.find(info.pixel_format)->second.order;
-    if (auto bl = metadata.get(controls::SensorBlackLevels); bl && bl->size() >= 4)
-    {
-        for (int i = 0; i < 4; ++i)
-        {
-            /* map Bayer order→R,G1,G2,B */
-            int c = ord[i] == 0 ? 0 :
-                    ord[i] == 2 ? 3 :
-                    1 + (i & 1);
-            black[c] = static_cast<uint16_t>((*bl)[i] *
-                                             dng_info.white / 65535.f + 0.5f);
-        }
-    }
-    else
-        std::fill(std::begin(black), std::end(black), 256);
 
     /* ──  4.  Prepare matrices  ───────────────────────────────── */
     int32_t matrixXY[18]; encode_rational_array(dng_info.CAM_XYZ, 9, matrixXY);
@@ -1058,8 +1220,8 @@ size_t DngEncoder::dng_save([[maybe_unused]] int                /*thread_num*/,
     IFDBuilder ifd(info.width, info.height);
     ifd.baseOffset = buf.usedSize;
 
-    uint16_t bits       = dng_info.bits;
-    uint32_t bitsPacked = bits;        // upper word = 0
+    uint32_t bitsPacked = storedBits;  // upper word = 0
+    uint16_t rawCompression = tiled ? 7 : COMPRESSION_NONE;   /* 7 = JPEG tiles */
 
     uint32_t typeFull = 0;
     uint16_t phot     = mono_ ? PHOTOMETRIC_MINISBLACK : PHOTOMETRIC_CFA;
@@ -1068,11 +1230,25 @@ size_t DngEncoder::dng_save([[maybe_unused]] int                /*thread_num*/,
     ifd.addEntry(256 , TIFF_LONG , 1, &info.width);
     ifd.addEntry(257 , TIFF_LONG , 1, &info.height);
     ifd.addEntry(258 , TIFF_SHORT, 1, &bitsPacked);
-    ifd.addEntry(259 , TIFF_SHORT, 1, &dng_info.compression);
+    ifd.addEntry(259 , TIFF_SHORT, 1, &rawCompression);
     ifd.addEntry(262 , TIFF_SHORT, 1, &phot);
-    ifd.addEntry(273 , TIFF_LONG , 1, &rawOff);
-    ifd.addEntry(278 , TIFF_LONG , 1, &info.height);
-    ifd.addEntry(279 , TIFF_LONG , 1, &rawSize);
+    if (tiled)
+    {
+        const cdng::TileGrid grid = cdng::tileGrid(info.width, info.height);
+        std::vector<uint32_t> tileOffsets(tiles.offsets);
+        for (uint32_t &o : tileOffsets)
+            o += rawOff;
+        ifd.addEntry(322 , TIFF_LONG , 1, &grid.tw);                      /* TileWidth */
+        ifd.addEntry(323 , TIFF_LONG , 1, &grid.th);                      /* TileLength */
+        ifd.addEntry(324 , TIFF_LONG , tileOffsets.size(), tileOffsets.data());
+        ifd.addEntry(325 , TIFF_LONG , tiles.bytes.size(), tiles.bytes.data());
+    }
+    else
+    {
+        ifd.addEntry(273 , TIFF_LONG , 1, &rawOff);
+        ifd.addEntry(278 , TIFF_LONG , 1, &info.height);
+        ifd.addEntry(279 , TIFF_LONG , 1, &rawSize);
+    }
     ifd.addEntry(277 , TIFF_SHORT, 1, &dng_info.samples_per_pixel);
     ifd.addEntry(284 , TIFF_SHORT, 1, &planar);
     ifd.addEntry(339 , TIFF_SHORT, 1, &sampFmt);
@@ -1099,38 +1275,15 @@ size_t DngEncoder::dng_save([[maybe_unused]] int                /*thread_num*/,
      * carries the black pedestal through and WhiteLevel becomes the linearised
      * maximum rather than 4095.
      */
-    std::vector<uint16_t> linTable;
     uint16_t white16 = static_cast<uint16_t>(dng_info.white);
 
     if (ccmp_linearize_)
     {
-        /* the knees cinepi-raw actually programmed into the sensor */
-        const double Knee1 = options_->ccmp_knee[0];
-        const double Knee2 = options_->ccmp_knee[1];
-        constexpr double Slope1 = 64.0, Slope2 = 16.0;     /* expansion factors      */
-        const double codeKnee2 = Knee1 + (Knee2 - Knee1) / Slope1;   /* 671.875 */
-        /*
-         * Use the 12-bit per-channel black computed above, not
-         * dng_info.black_levels[], which is still in the 16-bit container
-         * domain at this point. The table is shared by all four CFA
-         * channels, and the sensor companded against a single internal
-         * black, so one value is the right thing to key off.
-         */
+        /* table built in 2b; a lossy frame carries its log curve instead,
+         * which already has this linearisation folded in */
         const double blk = black[0];
-
-        linTable.resize(1u << dng_info.bits);
-        for (size_t c = 0; c < linTable.size(); ++c)
-        {
-            const double v = static_cast<double>(c) - blk;
-            double lin;
-            if (v < Knee1)            lin = v;
-            else if (v < codeKnee2)   lin = Knee1 + (v - Knee1) * Slope1;
-            else                      lin = Knee2 + (v - codeKnee2) * Slope2;
-
-            linTable[c] = static_cast<uint16_t>(std::clamp(blk + lin, 0.0, 65535.0));
-        }
-
-        ifd.addEntry(0xC618, TIFF_SHORT, linTable.size(), linTable.data());
+        if (!lossy)
+            ifd.addEntry(0xC618, TIFF_SHORT, linTable.size(), linTable.data());
         white16 = linTable.back();
 
         /*
@@ -1161,6 +1314,19 @@ size_t DngEncoder::dng_save([[maybe_unused]] int                /*thread_num*/,
          */
         baseline_exposure_stops_ =
             std::log2((static_cast<double>(white16) - blk) / (4095.0 - blk));
+    }
+
+    /*
+     * Lossy rungs: the tiles hold GP-Log2 codes. The LinearizationTable maps
+     * them back to linear on P..65535 with the pedestal P as BlackLevel, so
+     * black and white normalise exactly as the uncompressed file would and
+     * the signal below black (read noise) comes back unclipped.
+     */
+    if (lossy)
+    {
+        ifd.addEntry(0xC618, TIFF_SHORT, 4096, curve.inv);
+        std::fill(std::begin(black), std::end(black), curve.pedestal);
+        white16 = 65535;
     }
 
     /* black / white */
@@ -1221,6 +1387,55 @@ size_t DngEncoder::dng_save([[maybe_unused]] int                /*thread_num*/,
     /* patch TIFF header with IFD-0 offset */
     *reinterpret_cast<uint32_t*>(buf.buffer + 4) = ifd.baseOffset;
     return buf.usedSize;
+}
+
+// ──────────────────────────────────────────────────────────────
+//  Lossy rate control
+// ──────────────────────────────────────────────────────────────
+/*
+ * Each rung is a per-frame byte budget (W * H * 1.5 / ratio, i.e. the ratio
+ * against packed 12-bit), not a fixed quantiser. All workers share one scale;
+ * a take starts from where the last take at this ratio and ISO settled, or
+ * from a measured cold seed.
+ */
+int DngEncoder::lossyScale(int iso)
+{
+    std::lock_guard<std::mutex> lk(rc_mtx_);
+    if (rc_scale_ <= 0.0)
+    {
+        auto it = rc_memory_.find({ take_compression_, iso });
+        if (it != rc_memory_.end())
+            rc_scale_ = it->second;
+        else
+        {
+            /* cold seeds, measured on 4K RAW12 (see docs) */
+            rc_scale_ = take_compression_ == 3 ? 100.0 :
+                        take_compression_ == 5 ? 250.0 : 450.0;
+            rc_scale_ *= std::sqrt(std::clamp(iso, 100, 3200) / 100.0);
+        }
+    }
+    return static_cast<int>(std::lround(rc_scale_));
+}
+
+void DngEncoder::lossyUpdate(int iso, int usedScale, size_t bytes, size_t budget, uint64_t fn)
+{
+    std::lock_guard<std::mutex> lk(rc_mtx_);
+    if (!budget || !bytes || rc_scale_ <= 0.0)
+        return;
+    /* bytes go roughly as scale^-0.85: the scale that would have hit the
+     * budget on this frame */
+    const double hit = usedScale * std::pow(static_cast<double>(bytes) / budget, 1.0 / 0.85);
+    /* half way there, at most 25 % a frame: four workers run on frames a
+     * few apart, so a full step would overshoot */
+    double next = rc_scale_ * std::sqrt(hit / rc_scale_);
+    next = std::clamp(next, rc_scale_ * 0.8, rc_scale_ * 1.25);
+    rc_scale_ = std::clamp(next, 10.0, 20000.0);
+    rc_memory_[{ take_compression_, iso }] = rc_scale_;
+
+    if (fn % 48 == 0)
+        console->info("lossy {}:1 frame {}: scale {} -> {:.0f}, {:.2f} MB ({:.1f}:1 vs packed 12-bit)",
+                      take_compression_, fn, usedScale, rc_scale_, bytes / 1e6,
+                      budget * static_cast<double>(take_compression_) / bytes);
 }
 
 // ──────────────────────────────────────────────────────────────
