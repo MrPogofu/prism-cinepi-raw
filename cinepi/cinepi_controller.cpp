@@ -270,7 +270,9 @@ void CinePIController::process(CompletedRequestPtr &completed_request)
     if (const int64_t set_ns = gain_set_ns_.load(); set_ns)
     {
         auto ag = completed_request->metadata.get(libcamera::controls::AnalogueGain);
-        if (ag && std::fabs(*ag - gain_target_.load()) < 0.05f)
+        // the sensor applies gain in 0.3 dB (3.5 %) steps: 8x reads 7.94
+        const float target = gain_target_.load();
+        if (ag && target > 0.f && std::fabs(*ag / target - 1.f) < 0.04f)
         {
             const double ms = (std::chrono::steady_clock::now().time_since_epoch().count() - set_ns) / 1e6;
             console->info("ISO change reached the picture after {:.0f} ms (~{:.1f} frames)",
