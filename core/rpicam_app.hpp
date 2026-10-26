@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <queue>
+#include <deque>
 #include <set>
 #include <sstream>
 #include <string>
@@ -161,6 +162,16 @@ public:
 	void ShowPreview(CompletedRequestPtr &completed_request, Stream *stream);
 
 	void SetControls(const ControlList &controls);
+
+	// Most requests queued in libcamera at once (0 = all of them). A control
+
+	// change waits behind every queued request, so a deep buffer pool would
+
+	// otherwise mean a slow response to ISO / shutter / WB.
+
+	void SetMaxQueuedRequests(unsigned int n) { max_queued_requests_ = n; }
+	// SCHED_FIFO priority for libcamera's capture thread (0 = leave it alone).
+	void SetCaptureRtPriority(int priority) { capture_rt_priority_ = priority; }
 	StreamInfo GetStreamInfo(Stream const *stream) const;
 
 	static unsigned int verbosity;
@@ -235,6 +246,8 @@ private:
 	void makeRequests();
 	void queueRequest(CompletedRequest *completed_request);
 	void requestComplete(Request *request);
+	void queueOrPark(Request *request);
+	void unparkOne();
 	void previewDoneCallback(int fd);
 	void startPreview();
 	void stopPreview();
@@ -272,6 +285,13 @@ private:
 	// For setting camera controls.
 	std::mutex control_mutex_;
 	ControlList controls_;
+	// Request queue depth (see queueOrPark()). Requests beyond the cap wait
+	// here, buffers attached, and only take their controls when queued.
+	std::mutex park_mutex_;
+	std::deque<Request *> parked_requests_;
+	unsigned int queued_requests_ = 0;
+	unsigned int max_queued_requests_ = 0;
+	int capture_rt_priority_ = 0;
 	// Other:
 	uint64_t last_timestamp_;
 	uint64_t sequence_ = 0;

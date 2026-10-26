@@ -212,7 +212,15 @@ CinePiOptions::CinePiOptions()
                 ("preview-fps",
                     value<float>()->default_value(0.0f),
                     "Most frames per second sent to the display and the preview "
-                    "bridge; every Nth frame, so the cadence stays even (0 = every frame)");
+                    "bridge; every Nth frame, so the cadence stays even (0 = every frame)")
+                ("queue-depth",
+                    value<unsigned int>()->default_value(0),
+                    "Most requests queued in libcamera at once; the rest of --buffer-count "
+                    "waits in the app. Lower = faster ISO/shutter/WB response (0 = all)")
+                ("capture-rt-priority",
+                    value<int>()->default_value(0),
+                    "SCHED_FIFO priority for libcamera's capture thread, 1-49 (0 = off). "
+                    "Needs LimitRTPRIO in the service");
         options_.add(cinepi_group);
 }
 
@@ -502,6 +510,40 @@ bool CinePiOptions::Parse(int argc, char *argv[])
                         continue;
                 }
 
+                if (arg.rfind("--queue-depth=", 0) == 0 || arg == "--queue-depth") {
+                        std::string v;
+                        if (arg == "--queue-depth") {
+                                if (i + 1 >= argc)
+                                        throw std::runtime_error("--queue-depth requires a value");
+                                v = argv[++i];
+                        } else {
+                                v = arg.substr(sizeof("--queue-depth=") - 1);
+                        }
+                        try {
+                                RawOptions::queue_depth = static_cast<uint32_t>(std::stoul(v));
+                        } catch (const std::exception &) {
+                                throw std::runtime_error("--queue-depth requires a number");
+                        }
+                        continue;
+                }
+
+                if (arg.rfind("--capture-rt-priority=", 0) == 0 || arg == "--capture-rt-priority") {
+                        std::string v;
+                        if (arg == "--capture-rt-priority") {
+                                if (i + 1 >= argc)
+                                        throw std::runtime_error("--capture-rt-priority requires a value");
+                                v = argv[++i];
+                        } else {
+                                v = arg.substr(sizeof("--capture-rt-priority=") - 1);
+                        }
+                        try {
+                                RawOptions::capture_rt_priority = std::clamp(std::stoi(v), 0, 49);
+                        } catch (const std::exception &) {
+                                throw std::runtime_error("--capture-rt-priority requires a number");
+                        }
+                        continue;
+                }
+
                 /* not a CinePi flag – forward it */
                 forward.push_back(argv[i]);
         }
@@ -569,7 +611,8 @@ bool CinePiOptions::Parse(int argc, char *argv[])
                       cpuListToString(RawOptions::disk_affinity),
                       RawOptions::encode_nice ? std::to_string(*RawOptions::encode_nice) : std::string("auto"),
                       RawOptions::disk_nice ? std::to_string(*RawOptions::disk_nice) : std::string("auto"));
-        spdlog::info("cinepi-cli: preview_fps={}", RawOptions::preview_max_fps);
+        spdlog::info("cinepi-cli: preview_fps={} queue_depth={} capture_rt_priority={}",
+                     RawOptions::preview_max_fps, RawOptions::queue_depth, RawOptions::capture_rt_priority);
 
         return ok;
 }

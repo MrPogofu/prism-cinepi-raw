@@ -12,7 +12,10 @@
 #include "core/options.hpp"
 
 #include <cmath>
+#include <cstring>
 #include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
 #include <stdlib.h>
 
 #include <sys/ioctl.h>
@@ -849,11 +852,13 @@ void RPiCamApp::StartCamera()
 
 	camera_->requestCompleted.connect(this, &RPiCamApp::requestComplete);
 
-	for (std::unique_ptr<Request> &request : requests_)
 	{
-		if (camera_->queueRequest(request.get()) < 0)
-			throw std::runtime_error("Failed to queue request");
+		std::lock_guard<std::mutex> lock(park_mutex_);
+		parked_requests_.clear();
+		queued_requests_ = 0;
 	}
+	for (std::unique_ptr<Request> &request : requests_)
+		queueOrPark(request.get());
 
 	LOG(2, "Camera started!");
 }
@@ -880,6 +885,12 @@ void RPiCamApp::StopCamera()
 	// An application might be holding a CompletedRequest, so queueRequest will get
 	// called to delete it later, but we need to know not to try and re-queue it.
 	completed_requests_.clear();
+
+	{
+		std::lock_guard<std::mutex> lock(park_mutex_);
+		parked_requests_.clear();
+		queued_requests_ = 0;
+	}
 
 	msg_queue_.Clear();
 
@@ -943,6 +954,25 @@ void RPiCamApp::queueRequest(CompletedRequest *completed_request)
 			throw std::runtime_error("failed to add buffer to request in QueueRequest");
 	}
 
+	queueOrPark(request);
+}
+
+// Queue a request in libcamera, or park it if max_queued_requests_ are
+// already queued. A request's controls are acted on only when it reaches the
+// front of libcamera's queue, so they are attached here, at queue time: a
+// parked request picks up whatever was set while it waited.
+void RPiCamApp::queueOrPark(Request *request)
+{
+	{
+		std::lock_guard<std::mutex> lock(park_mutex_);
+		if (max_queued_requests_ && queued_requests_ >= max_queued_requests_)
+		{
+			parked_requests_.push_back(request);
+			return;
+		}
+		queued_requests_++;
+	}
+
 	{
 		std::lock_guard<std::mutex> lock(control_mutex_);
 		request->controls() = std::move(controls_);
@@ -950,6 +980,36 @@ void RPiCamApp::queueRequest(CompletedRequest *completed_request)
 
 	if (camera_->queueRequest(request) < 0)
 		throw std::runtime_error("failed to queue request");
+}
+
+// A request has left libcamera's queue: queue the oldest parked one in its
+// place. Runs on libcamera's thread, so it must not take camera_stop_mutex_
+// (StopCamera() holds it while waiting for these callbacks), and a queue
+// failure while the camera is stopping is not an error.
+void RPiCamApp::unparkOne()
+{
+	Request *next = nullptr;
+	{
+		std::lock_guard<std::mutex> lock(park_mutex_);
+		if (queued_requests_)
+			queued_requests_--;
+		if (!camera_started_ || parked_requests_.empty())
+			return;
+		next = parked_requests_.front();
+		parked_requests_.pop_front();
+		queued_requests_++;
+	}
+
+	{
+		std::lock_guard<std::mutex> lock(control_mutex_);
+		next->controls() = std::move(controls_);
+	}
+
+	if (camera_->queueRequest(next) < 0)
+	{
+		std::lock_guard<std::mutex> lock(park_mutex_);
+		queued_requests_--;
+	}
 }
 
 void RPiCamApp::PostMessage(MsgType &t, MsgPayload &p)
@@ -1135,6 +1195,27 @@ void RPiCamApp::makeRequests()
 
 void RPiCamApp::requestComplete(Request *request)
 {
+	// This runs on libcamera's CameraManager thread, which moves every frame
+	// from the sensor front end to a request. Under load, plain scheduling
+	// delays on it lose frames even with CPU to spare, so it raises itself to
+	// a low real-time priority the first time it gets here: far below the
+	// kernel's IRQ threads (50), so NVMe completions still come first.
+	thread_local bool rt_tried = false;
+	if (!rt_tried && capture_rt_priority_ > 0)
+	{
+		rt_tried = true;
+		sched_param sp {};
+		sp.sched_priority = capture_rt_priority_;
+		int err = pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+		if (err)
+			LOG(1, "Capture thread stays SCHED_OTHER: SCHED_FIFO " << capture_rt_priority_ << " refused ("
+				<< strerror(err) << "); needs LimitRTPRIO in the service");
+		else
+			LOG(1, "Capture thread raised to SCHED_FIFO " << capture_rt_priority_);
+	}
+
+	unparkOne();
+
 	if (request->status() == Request::RequestCancelled)
 	{
 		// If the request is cancelled while the camera is still running, it indicates

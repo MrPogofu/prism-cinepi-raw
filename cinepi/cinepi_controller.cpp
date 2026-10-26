@@ -264,6 +264,22 @@ void CinePIController::process(CompletedRequestPtr &completed_request)
     }
 
     /* ────────────────────────────────────────────────────────────── */
+    /*  1b. Control latency: how long an ISO change took to reach a  */
+    /*      frame. Logged once per change; cheap otherwise.          */
+    /* ────────────────────────────────────────────────────────────── */
+    if (const int64_t set_ns = gain_set_ns_.load(); set_ns)
+    {
+        auto ag = completed_request->metadata.get(libcamera::controls::AnalogueGain);
+        if (ag && std::fabs(*ag - gain_target_.load()) < 0.05f)
+        {
+            const double ms = (std::chrono::steady_clock::now().time_since_epoch().count() - set_ns) / 1e6;
+            console->info("ISO change reached the picture after {:.0f} ms (~{:.1f} frames)",
+                          ms, ms * completed_request->framerate / 1000.0);
+            gain_set_ns_.store(0);
+        }
+    }
+
+    /* ────────────────────────────────────────────────────────────── */
     /*  2. Feed encoder with µs-since-epoch (for DNG time-code)      */
     /*     Every frame, whatever happens to the stats below.          */
     /* ────────────────────────────────────────────────────────────── */
@@ -390,6 +406,8 @@ void CinePIController::mainThread(){
                 libcamera::ControlList cl;
                 cl.set(libcamera::controls::AnalogueGain, iso_);
                 app_->SetControls(cl);
+                gain_target_.store(static_cast<float>(iso_));
+                gain_set_ns_.store(std::chrono::steady_clock::now().time_since_epoch().count());
             }
         }},
         { CONTROL_KEY_WB, [this](const std::optional<std::string>& r) {

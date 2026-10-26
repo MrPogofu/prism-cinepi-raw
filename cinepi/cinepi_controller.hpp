@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
@@ -52,6 +53,11 @@ class CinePIController : public CinePIState
         };
 
         bool buffer_size_sent_ = false;
+
+        // Last ISO change, for the control-latency log in process():
+        // steady_clock ns when it was set (0 = none pending) and its gain.
+        std::atomic<int64_t> gain_set_ns_{0};
+        std::atomic<float> gain_target_{0.f};
 
         // Live stats go to Redis at most this often (see process()).
         static constexpr std::chrono::milliseconds kStatsInterval{100};

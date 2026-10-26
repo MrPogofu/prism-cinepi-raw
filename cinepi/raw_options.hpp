@@ -64,4 +64,10 @@ struct RawOptions : public VideoOptions
 
     /* most frames/s sent to the display and the preview bridge (0 = all) */
     float preview_max_fps { 0.0f };
+
+    /* most requests queued in libcamera at once (0 = every buffer) */
+    uint32_t queue_depth { 0 };
+
+    /* SCHED_FIFO priority for libcamera's capture thread (0 = off) */
+    int capture_rt_priority { 0 };
 };

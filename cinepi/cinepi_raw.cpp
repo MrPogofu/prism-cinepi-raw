@@ -55,6 +55,8 @@ static void event_loop(CinePIRecorder &app, CinePIController &controller, CinePI
 	app.SetMetadataReadyCallback(std::bind(&Output::MetadataReady, output.get(), _1));
 
 	app.OpenCamera();
+	app.SetMaxQueuedRequests(options->queue_depth);
+	app.SetCaptureRtPriority(options->capture_rt_priority);
         //app.ConfigureViewfinder();
 	app.StartEncoder();
 	std::vector<std::shared_ptr<libcamera::Camera>> cameras = app.GetCameras();
