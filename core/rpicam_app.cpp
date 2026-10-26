@@ -637,6 +637,13 @@ void RPiCamApp::ConfigureVideo(unsigned int flags, uint8_t thumbnailFactor)
 
 	Size preview_size(configuration_->at(1).size.width >> thumbnailFactor, configuration_->at(1).size.height >> thumbnailFactor);
 	preview_size.alignDownTo(2, 2);
+	// Nothing reads the main (ISP) stream when there is a lores stream: the
+	// DNGs come from the raw stream and the preview from lores. At the raw
+	// size it was a full 4K YUV420 frame written by the PiSP back end on
+	// every frame (12 MB, ~535 MB/s of memory traffic at 43 fps). Keep it
+	// as small as the pipeline allows: the lores size.
+	if (have_lores_stream && !options_->no_raw)
+		preview_size = configuration_->at(lores_index).size;
 	configuration_->at(0).size = preview_size;
 
 	configureDenoise(options_->denoise == "auto" ? "cdn_fast" : options_->denoise);
