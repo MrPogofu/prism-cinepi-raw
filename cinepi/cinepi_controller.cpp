@@ -452,8 +452,8 @@ void CinePIController::mainThread(){
             if(r) {
                 compression_ = stoi(*r);
                 options_->compression = compression_;
-                cameraInit_ = true;
-                buffer_size_sent_ = false;
+                // No camera restart: the encoder picks this up when the
+                // next take starts (DngEncoder::setup_encoder).
             }
         }},
         { "lv_zoom", [this](const std::optional<std::string>& r) {

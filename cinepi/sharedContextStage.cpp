@@ -81,6 +81,8 @@ private:
     std::shared_ptr<spdlog::logger> console;
 
     void parseMetaData(libcamera::ControlList &ctrls);
+    void attach();
+    void detach();
 
     int segment_id;
     SharedMemoryBuffer* shared_data;
@@ -105,54 +107,72 @@ sharedContextStage::sharedContextStage(RPiCamApp *app) : PostProcessingStage(app
 {
     // Constructor initialization if needed.
     console = spdlog::stdout_color_mt("sharedContextStage");
+    attach();
+}
+
+/*
+ * The segment is detached in Teardown(), and a camera reconfigure (a mode,
+ * thumbnail or compression change) runs Teardown() then Configure() on the
+ * same stage, so Configure() attaches again rather than writing through a
+ * detached pointer, which crashed cinepi-raw on every reconfigure.
+ */
+void sharedContextStage::attach()
+{
+    if (shared_data)
+        return;
 
     const int size = sizeof(SharedMemoryBuffer);
-    
+
     // Generate a unique key for the shared memory segment
     segment_key = ftok("/tmp", PROJECT_ID);
 
     // Try to obtain an existing segment or create a new one
     segment_id = shmget(segment_key, size, IPC_CREAT | S_IRUSR | S_IWUSR);
     if (segment_id == -1) {
-        // Handle error
+        console->warn("shared context unavailable: shmget failed");
+        return;
     }
 
     // Attach the shared memory segment
-    shared_data = (SharedMemoryBuffer*)shmat(segment_id, NULL, 0);
-    if (shared_data == (void*) -1) {
-        // Handle error
+    void *p = shmat(segment_id, NULL, 0);
+    if (p == (void*) -1) {
+        console->warn("shared context unavailable: shmat failed");
+        return;
     }
+    shared_data = static_cast<SharedMemoryBuffer *>(p);
 
-    if(shared_data->frame == -1){
-        shared_data->frame = 0;
-        shared_data->procid = getpid();
-        shared_data->ts = getTs();
-    }else{
-        shared_data->fd_raw = -1;
-        shared_data->fd_isp = -1;
-        shared_data->fd_lores = -1;
-        shared_data->frame = 0;
-        shared_data->procid = getpid();
-        shared_data->ts = getTs();
-    }
+    shared_data->fd_raw = -1;
+    shared_data->fd_isp = -1;
+    shared_data->fd_lores = -1;
+    shared_data->frame = 0;
+    shared_data->procid = getpid();
+    shared_data->ts = getTs();
+}
 
-    
+void sharedContextStage::detach()
+{
+    if (!shared_data)
+        return;
+    shmdt(shared_data);
+    shmctl(segment_id, IPC_RMID, NULL);
+    shared_data = nullptr;
 }
 
 sharedContextStage::~sharedContextStage() 
 {
-    shmdt(shared_data);
-    shmctl(segment_id, IPC_RMID, NULL);
+    detach();
 }
 
 void sharedContextStage::Teardown(){
-    shmdt(shared_data);
-    shmctl(segment_id, IPC_RMID, NULL);
+    detach();
 }
 
 
 void sharedContextStage::Configure()
 {
+    attach();
+    if (!shared_data)
+        return;
     shared_data->raw = app_->GetStreamInfo(app_->RawStream());
     shared_data->isp = app_->GetStreamInfo(app_->GetMainStream());
     // shared_data->lores = app_->GetStreamInfo(app_->LoresStream());
@@ -162,6 +182,8 @@ void sharedContextStage::Configure()
 
 bool sharedContextStage::Process(CompletedRequestPtr &completed_request)
 {
+    if (!shared_data)
+        return false;
     shared_data->ts = getTs();
 
     auto stats = completed_request->metadata.get(libcamera::controls::rpi::PispStatsOutput);
