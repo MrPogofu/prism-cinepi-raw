@@ -152,6 +152,8 @@ private:
     /* Compressed CinemaDNG for this take, latched in setup_encoder() from
      * the "compress" key: 0 uncompressed, 1 lossless, 3/5/7 lossy ratio. */
     int take_compression_{0};
+    /* thumbnail decimation: 1, or 2 for compressed takes */
+    uint32_t thumb_step_{1};
     /* Lossy rate control: one quantiser scale shared by the encode workers,
      * moved after each frame towards the take's byte budget, and remembered
      * per ratio and ISO so the next take starts where this one settled. */

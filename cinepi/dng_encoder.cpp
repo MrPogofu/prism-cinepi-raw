@@ -746,6 +746,11 @@ void DngEncoder::setup_encoder(const libcamera::StreamConfiguration &cfg,
             rc_scale_ = 0.0;      /* reseed from rc_memory_ on the first frame */
         }
         take_compression_ = mode;
+        /* a compressed frame is small enough that a full-size uncompressed
+         * thumbnail (1.2 MB at 836x470) would be a large share of it */
+        thumb_step_ = mode ? 2 : 1;
+        dng_info.thumbWidth  = static_cast<uint16_t>(lo_cfg.size.width / thumb_step_);
+        dng_info.thumbHeight = static_cast<uint16_t>(lo_cfg.size.height / thumb_step_);
         {
             std::lock_guard<std::mutex> lk(tables_mtx_);
             tables_.reset();              /* a take builds its own tables */
@@ -812,13 +817,16 @@ size_t DngEncoder::dng_save([[maybe_unused]] int                /*thread_num*/,
     write_uint32(buf, 0);               /* IFD-0 offset (patched later) */
 
     /* ──  1.  Thumbnail copy (RGB colour, mono fallback)  ─────── */
-    /* lomem is the contiguous EncodeItem::thumb snapshot (width == stride).
-       When it holds a full YUV420 frame (losize >= w*h*3/2) we convert it
-       to RGB888; a Y-only snapshot is written as 8-bit mono instead. */
+    /* lomem is the contiguous EncodeItem::thumb snapshot of the lores frame
+       (width == stride). When it holds a full YUV420 frame (losize >=
+       w*h*3/2) we convert it to RGB888; a Y-only snapshot is written as
+       8-bit mono instead. Compressed takes keep every thumb_step_-th pixel. */
     const uint32_t thumbW     = dng_info.thumbWidth;
     const uint32_t thumbH     = dng_info.thumbHeight;
-    const size_t   thumbYSize = (size_t)thumbW * thumbH;
-    const bool colorThumb = lomem && losize >= thumbYSize * 3 / 2;
+    const uint32_t step       = thumb_step_;
+    const uint32_t srcW       = loinfo.width;
+    const size_t   srcYSize   = (size_t)srcW * loinfo.height;
+    const bool colorThumb = lomem && losize >= srcYSize * 3 / 2;
 
     const uint32_t thumbOff  = buf.offset;
     uint16_t       thumbSpp  = colorThumb ? 3 : 1;
@@ -828,20 +836,22 @@ size_t DngEncoder::dng_save([[maybe_unused]] int                /*thread_num*/,
     {
         /* BT.601 video-range YUV420 → RGB888, one row at a time */
         const uint8_t *yPlane = lomem;
-        const uint8_t *uPlane = lomem + thumbYSize;
-        const uint8_t *vPlane = uPlane + thumbYSize / 4;
+        const uint8_t *uPlane = lomem + srcYSize;
+        const uint8_t *vPlane = uPlane + srcYSize / 4;
         std::vector<uint8_t> rgbRow((size_t)thumbW * 3);
 
         for (uint32_t y = 0; y < thumbH; ++y)
         {
-            const uint8_t *yRow = yPlane + (size_t)y * thumbW;
-            const uint8_t *uRow = uPlane + (size_t)(y / 2) * (thumbW / 2);
-            const uint8_t *vRow = vPlane + (size_t)(y / 2) * (thumbW / 2);
+            const uint32_t sy = y * step;
+            const uint8_t *yRow = yPlane + (size_t)sy * srcW;
+            const uint8_t *uRow = uPlane + (size_t)(sy / 2) * (srcW / 2);
+            const uint8_t *vRow = vPlane + (size_t)(sy / 2) * (srcW / 2);
             for (uint32_t x = 0; x < thumbW; ++x)
             {
-                const int c = 298 * (yRow[x] - 16);
-                const int d = uRow[x / 2] - 128;
-                const int e = vRow[x / 2] - 128;
+                const uint32_t sx = x * step;
+                const int c = 298 * (yRow[sx] - 16);
+                const int d = uRow[sx / 2] - 128;
+                const int e = vRow[sx / 2] - 128;
                 rgbRow[3 * x + 0] = std::clamp((c + 409 * e + 128) >> 8, 0, 255);
                 rgbRow[3 * x + 1] = std::clamp((c - 100 * d - 208 * e + 128) >> 8, 0, 255);
                 rgbRow[3 * x + 2] = std::clamp((c + 516 * d + 128) >> 8, 0, 255);
@@ -851,8 +861,13 @@ size_t DngEncoder::dng_save([[maybe_unused]] int                /*thread_num*/,
     }
     else
     {
+        std::vector<uint8_t> monoRow(thumbW);
         for (uint32_t y = 0; y < thumbH; ++y)
-            write_pod(buf, lomem + (size_t)y * thumbW, thumbW);
+        {
+            for (uint32_t x = 0; x < thumbW; ++x)
+                monoRow[x] = lomem[(size_t)y * step * srcW + x * step];
+            write_pod(buf, monoRow.data(), thumbW);
+        }
     }
     const uint32_t thumbSize = buf.offset - thumbOff;
 
@@ -1408,10 +1423,9 @@ int DngEncoder::lossyScale(int iso)
             rc_scale_ = it->second;
         else
         {
-            /* cold seeds, measured on 4K RAW12 (see docs) */
-            rc_scale_ = take_compression_ == 3 ? 100.0 :
-                        take_compression_ == 5 ? 250.0 : 450.0;
-            rc_scale_ *= std::sqrt(std::clamp(iso, 100, 3200) / 100.0);
+            /* cold seeds: where 4K RAW12 settled at ISO 1000 */
+            rc_scale_ = take_compression_ == 3 ? 56.0 :
+                        take_compression_ == 5 ? 169.0 : 273.0;
         }
     }
     return static_cast<int>(std::lround(rc_scale_));
