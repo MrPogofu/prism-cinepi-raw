@@ -78,6 +78,7 @@ static void event_loop(CinePIRecorder &app, CinePIController &controller, CinePI
 		                  enc->timecodeStartFrames(), enc->timecodeBase(),
 		                  enc->originationDate, controller.audioSyncOffsetMs(),
 		                  controller.audioNoiseReductionDb());
+		enc->endTake();
 	};
 
 	for (unsigned int count = 0; ; count++)

@@ -132,6 +132,13 @@ public:
 	}
 	void reset_encoder(){
 		encoder_initialized_ = false;
+		take_active_ = true;
+	}
+	/* recording stopped: once the last frame is written the pool shrinks */
+	void endTake(){
+		take_active_ = false;
+		if (ram_bytes_.load() == 0)
+			trimPool();
 	}
     bool buffer_full()           // inline definition
     {
@@ -221,6 +228,8 @@ private:
     std::atomic<bool>       stop_warm_{false};
     std::atomic<bool>       warm_busy_{false};
     void     warmPool(size_t target);
+    void     trimPool();
+    std::atomic<bool>       take_active_{false};
 
     uint8_t *acquirePooledBuffer();
     void     releasePooledBuffer(uint8_t *buffer);

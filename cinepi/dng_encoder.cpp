@@ -1814,6 +1814,8 @@ void DngEncoder::diskThread(int num)
             ram_bytes_ -= std::min(ram_bytes_.load(), disk_item.held);
             ram_cv_.notify_all();
         }
+        if (ram_bytes_.load() == 0 && !take_active_.load())
+            trimPool();
 
         auto end_time = std::chrono::high_resolution_clock::now();
         auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time).count();
@@ -1929,6 +1931,31 @@ void DngEncoder::warmPool(size_t target)
             std::this_thread::sleep_for(pace);
         }
     });
+}
+
+/* Once a take has been written out, keep about a second of buffers for the
+ * next one and free the rest off-thread. A long take grows the pool to most
+ * of RAM, and keeping it left the idle camera ~750 MB for everything else. */
+void DngEncoder::trimPool()
+{
+    const size_t keep = std::max<int32_t>(24, nominal_fps_num_ / std::max<int32_t>(1, nominal_fps_den_));
+    std::vector<uint8_t *> spare;
+    {
+        std::lock_guard<std::mutex> lock(buffer_pool_mutex_);
+        if (buffer_pool_.size() <= keep)
+            return;
+        spare.assign(buffer_pool_.begin() + keep, buffer_pool_.end());
+        buffer_pool_.resize(keep);
+    }
+    console->info("Frame pool trimmed to {} buffers ({} freed)", keep, spare.size());
+    std::thread([spare = std::move(spare)] {
+        setpriority(PRIO_PROCESS, 0, 10);
+        for (auto *ptr : spare)
+            free(ptr);
+#ifdef __GLIBC__
+        malloc_trim(0);
+#endif
+    }).detach();
 }
 
 /* The pool holds buffers of pooled_buffer_size_, which warmPool() moves to
