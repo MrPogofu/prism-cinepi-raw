@@ -783,14 +783,30 @@ struct AcLut
 	}
 };
 
-inline void emitBlock(BitWriter &bw, const int16_t *zz, uint64_t mask, int &prevDc, const Huff &D, const Huff &A,
+/* A block's codes are gathered into up to 56 bits before each put(): a
+ * symbol is at most 31 bits, and most blocks need one or two puts. */
+inline void emitBlock(WideBitWriter &bw, const int16_t *zz, uint64_t mask, int &prevDc, const Huff &D, const Huff &A,
 					  const AcLut &L)
 {
+	uint64_t pend = 0;
+	int plen = 0;
+	auto add = [&](uint64_t code, int len)
+	{
+		if (plen + len > 56)
+		{
+			bw.put(pend, plen);
+			pend = 0;
+			plen = 0;
+		}
+		pend = (pend << len) | code;
+		plen += len;
+	};
+
 	const int diff = zz[0] - prevDc;
 	prevDc = zz[0];
 	int k = nbits(std::abs(diff));
 	const uint32_t dmag = static_cast<uint32_t>(diff + (diff >> 31)) & ((1u << k) - 1u);
-	bw.put((static_cast<uint32_t>(D.code[k]) << k) | dmag, D.size[k] + k);
+	add((static_cast<uint32_t>(D.code[k]) << k) | dmag, D.size[k] + k);
 
 	uint64_t m = mask & ~1ull;
 	int last = 0;
@@ -800,21 +816,22 @@ inline void emitBlock(BitWriter &bw, const int16_t *zz, uint64_t mask, int &prev
 		m &= m - 1;
 		int run = i - last - 1;
 		for (; run > 15; run -= 16)
-			bw.put(A.code[0xF0], A.size[0xF0]);
+			add(A.code[0xF0], A.size[0xF0]);
 		const int v = zz[i];
 		if (static_cast<unsigned>(v + AcLut::kV - 1) < 2u * AcLut::kV - 1)
-			bw.put(L.code[run][v + AcLut::kV], L.len[run][v + AcLut::kV]);
+			add(L.code[run][v + AcLut::kV], L.len[run][v + AcLut::kV]);
 		else
 		{
 			k = nbits(std::abs(v));
 			const int sym = (run << 4) | k;
 			const uint32_t mag = static_cast<uint32_t>(v + (v >> 31)) & ((1u << k) - 1u);
-			bw.put((static_cast<uint32_t>(A.code[sym]) << k) | mag, A.size[sym] + k);
+			add((static_cast<uint32_t>(A.code[sym]) << k) | mag, A.size[sym] + k);
 		}
 		last = i;
 	}
 	if (last != 63)
-		bw.put(A.code[0x00], A.size[0x00]);
+		add(A.code[0x00], A.size[0x00]);
+	bw.put(pend, plen);
 }
 
 struct LossyHuff
@@ -849,18 +866,29 @@ void lossyTile(const Source &s, const LogCurve &curve, const uint16_t *Q, const 
 	/* Blackmagic's split-row layout: component c holds column parity c; its
 	 * left half is the even Bayer rows and its right half the odd ones, so
 	 * each component row carries two Bayer rows of one colour pair. */
+	/* A tile wholly inside the frame's width reads the frame's rows in
+	 * place; one that sticks out past it is copied and padded first. */
+	const bool inside = vw == tw;
+	auto bayerRow = [&](uint32_t y, std::vector<uint16_t> &copy) -> const uint16_t *
+	{
+		y = std::min(y, vh - 1);
+		if (inside)
+			return reinterpret_cast<const uint16_t *>(s.data + static_cast<size_t>(y0 + y) * s.stride) + x0;
+		loadRow(s, x0, y0 + y, tw, vw, copy.data());
+		return copy.data();
+	};
 	for (uint32_t j = 0; j < h; j++)
 	{
-		loadRow(s, x0, y0 + std::min(2 * j, vh - 1), tw, vw, rowA.data());
-		loadRow(s, x0, y0 + std::min(2 * j + 1, vh - 1), tw, vw, rowB.data());
+		const uint16_t *ra = bayerRow(2 * j, rowA);
+		const uint16_t *rb = bayerRow(2 * j + 1, rowB);
 		int16_t *c0 = plane[0].data() + static_cast<size_t>(j) * tw;
 		int16_t *c1 = plane[1].data() + static_cast<size_t>(j) * tw;
 		for (uint32_t x = 0; x < hw; x++)
 		{
-			c0[x] = static_cast<int16_t>(curve.fwd[rowA[2 * x] >> 4] - 2048);
-			c1[x] = static_cast<int16_t>(curve.fwd[rowA[2 * x + 1] >> 4] - 2048);
-			c0[hw + x] = static_cast<int16_t>(curve.fwd[rowB[2 * x] >> 4] - 2048);
-			c1[hw + x] = static_cast<int16_t>(curve.fwd[rowB[2 * x + 1] >> 4] - 2048);
+			c0[x] = static_cast<int16_t>(curve.fwd[ra[2 * x] >> 4] - 2048);
+			c1[x] = static_cast<int16_t>(curve.fwd[ra[2 * x + 1] >> 4] - 2048);
+			c0[hw + x] = static_cast<int16_t>(curve.fwd[rb[2 * x] >> 4] - 2048);
+			c1[hw + x] = static_cast<int16_t>(curve.fwd[rb[2 * x + 1] >> 4] - 2048);
 		}
 	}
 
@@ -939,7 +967,7 @@ void lossyTile(const Source &s, const LogCurve &curve, const uint16_t *Q, const 
 		o.u8(static_cast<uint8_t>(c ? 0x11 : 0x00));
 		o.u8(0); o.u8(63); o.u8(0);
 
-		BitWriter bwr(o);
+		WideBitWriter bwr(o);
 		int prevDc = 0;
 		thread_local AcLut acLutTls;
 		AcLut &acLut = acLutTls;

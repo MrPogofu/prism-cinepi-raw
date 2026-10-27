@@ -209,6 +209,11 @@ private:
     std::mutex              buffer_pool_mutex_;
     size_t                  pooled_buffer_size_{0};
 
+    std::thread             warm_thread_;
+    std::atomic<bool>       stop_warm_{false};
+    std::atomic<bool>       warm_busy_{false};
+    void     warmPool(size_t target);
+
     uint8_t *acquirePooledBuffer();
     void     releasePooledBuffer(uint8_t *buffer);
     void     drainPooledBuffers();

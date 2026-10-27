@@ -453,6 +453,9 @@ DngEncoder::DngEncoder(RawOptions const *options)
 
 DngEncoder::~DngEncoder()
 {
+    stop_warm_.store(true);
+    if (warm_thread_.joinable())
+        warm_thread_.join();
     stopThreads();
     drainPooledBuffers();
     console->info("DngEncoder stopped!");
@@ -882,6 +885,8 @@ void DngEncoder::setup_encoder(const libcamera::StreamConfiguration &cfg,
 
     console->info("RAM pool: up to {} frames  (~{} MB)",
                   max_ram_buffers_, (max_ram_buffers_ * dng_info.buffer_size) >> 20);
+    warmPool(std::min<size_t>(max_ram_buffers_ / 2,
+                              std::max<int32_t>(24, (nominal_fps_num_ + nominal_fps_den_ - 1) / nominal_fps_den_)));
 
 
     encoder_initialized_ = true;
@@ -1803,6 +1808,40 @@ void DngEncoder::clearPool()
         }
         ram_cv_.notify_all();
     }
+}
+
+/* A take whose frames outrun the disk needs a new frame buffer for every
+ * frame, and the kernel faults in and zeroes a new buffer's pages on the
+ * encoder thread, mid-take. The first take after the frame size changed (an
+ * empty pool) lost a few frames that way at 4K 60 uncompressed. So at each
+ * take start a low-priority thread fills the pool up to `target` ready
+ * buffers (about a second of frames) on whatever CPU is spare. */
+void DngEncoder::warmPool(size_t target)
+{
+    /* runs on the event loop at take start: never wait for a previous
+     * warm-up still going, just leave it to finish */
+    const size_t size = dng_info.buffer_size;
+    if (!size || stop_warm_.load() || warm_busy_.exchange(true))
+        return;
+    if (warm_thread_.joinable())
+        warm_thread_.join();   /* finished: warm_busy_ was clear */
+    warm_thread_ = std::thread([this, target, size] {
+        configureThreadContext("dng-warm", 0, 1, std::nullopt, 10);
+        struct Done { std::atomic<bool> &b; ~Done() { b.store(false); } } done{ warm_busy_ };
+        for (size_t made = 0; made < target && !stop_warm_.load(); made++)
+        {
+            {
+                std::lock_guard<std::mutex> lock(buffer_pool_mutex_);
+                if ((pooled_buffer_size_ && pooled_buffer_size_ != size) || buffer_pool_.size() >= target)
+                    return;
+            }
+            uint8_t *b = nullptr;
+            if (posix_memalign(reinterpret_cast<void **>(&b), BLOCK_SIZE, size) != 0)
+                return;
+            std::memset(b, 0, size);   /* fault the pages in here, not on an encoder */
+            releasePooledBuffer(b);    /* into the pool (freed if the size moved on) */
+        }
+    });
 }
 
 uint8_t *DngEncoder::acquirePooledBuffer()
