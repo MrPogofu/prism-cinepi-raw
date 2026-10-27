@@ -670,19 +670,23 @@ struct ZigZag
 	}
 };
 
-/* bit f set for every nonzero q[f] */
+/* bit f set for every nonzero q[f]: one byte flag per coefficient, each
+ * weighted by its bit, then three rounds of pairwise adds pack the 64 flags
+ * into 8 bytes (a per-row horizontal add was the slow part) */
 inline uint64_t nonzeroBits(const int16_t *q)
 {
-	static const uint8_t kWeights[8] = { 1, 2, 4, 8, 16, 32, 64, 128 };
-	const uint8x8_t w = vld1_u8(kWeights);
-	uint64_t m = 0;
-	for (int r = 0; r < 8; r++)
+	static const uint8_t kWeights[16] = { 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128 };
+	const uint8x16_t w = vld1q_u8(kWeights);
+	uint8x16_t f[4];
+	for (int i = 0; i < 4; i++)
 	{
-		const int16x8_t v = vld1q_s16(q + 8 * r);
-		const uint8x8_t nz = vmovn_u16(vtstq_s16(v, v));
-		m |= static_cast<uint64_t>(vaddv_u8(vand_u8(nz, w))) << (8 * r);
+		const int16x8_t a = vld1q_s16(q + 16 * i), b = vld1q_s16(q + 16 * i + 8);
+		f[i] = vandq_u8(vcombine_u8(vmovn_u16(vtstq_s16(a, a)), vmovn_u16(vtstq_s16(b, b))), w);
 	}
-	return m;
+	const uint8x16_t p0 = vpaddq_u8(f[0], f[1]), p1 = vpaddq_u8(f[2], f[3]);
+	const uint8x16_t p2 = vpaddq_u8(p0, p1);
+	const uint8x16_t p3 = vpaddq_u8(p2, p2);
+	return vgetq_lane_u64(vreinterpretq_u64_u8(p3), 0);
 }
 #else
 inline void transpose8(float (&r)[8][8])
@@ -712,11 +716,93 @@ struct ZigZag
 };
 #endif
 
+#if defined(__aarch64__)
+/* aanColumns on a block held in registers: r[i] is row i, four columns per
+ * vector (lo: 0-3, hi: 4-7). The same float operations in the same order as
+ * the scalar pass (multiplies and adds kept separate, as -std=c++17 doesn't
+ * contract them), so the result is bit-identical. */
+inline void aanColumnsV(float32x4_t (&r)[8])
+{
+	const float32x4_t tmp0 = vaddq_f32(r[0], r[7]), tmp7 = vsubq_f32(r[0], r[7]);
+	const float32x4_t tmp1 = vaddq_f32(r[1], r[6]), tmp6 = vsubq_f32(r[1], r[6]);
+	const float32x4_t tmp2 = vaddq_f32(r[2], r[5]), tmp5 = vsubq_f32(r[2], r[5]);
+	const float32x4_t tmp3 = vaddq_f32(r[3], r[4]), tmp4 = vsubq_f32(r[3], r[4]);
+
+	const float32x4_t tmp10 = vaddq_f32(tmp0, tmp3), tmp13 = vsubq_f32(tmp0, tmp3);
+	const float32x4_t tmp11 = vaddq_f32(tmp1, tmp2), tmp12 = vsubq_f32(tmp1, tmp2);
+	r[0] = vaddq_f32(tmp10, tmp11);
+	r[4] = vsubq_f32(tmp10, tmp11);
+	const float32x4_t z1 = vmulq_n_f32(vaddq_f32(tmp12, tmp13), 0.707106781f);
+	r[2] = vaddq_f32(tmp13, z1);
+	r[6] = vsubq_f32(tmp13, z1);
+
+	const float32x4_t o10 = vaddq_f32(tmp4, tmp5), o11 = vaddq_f32(tmp5, tmp6), o12 = vaddq_f32(tmp6, tmp7);
+	const float32x4_t z5 = vmulq_n_f32(vsubq_f32(o10, o12), 0.382683433f);
+	const float32x4_t z2 = vaddq_f32(vmulq_n_f32(o10, 0.541196100f), z5);
+	const float32x4_t z4 = vaddq_f32(vmulq_n_f32(o12, 1.306562965f), z5);
+	const float32x4_t z3 = vmulq_n_f32(o11, 0.707106781f);
+	const float32x4_t z11 = vaddq_f32(tmp7, z3), z13 = vsubq_f32(tmp7, z3);
+	r[5] = vaddq_f32(z13, z2);
+	r[3] = vsubq_f32(z13, z2);
+	r[1] = vaddq_f32(z11, z4);
+	r[7] = vsubq_f32(z11, z4);
+}
+#endif
+
 /* DCT, quantise and zigzag one 8x8 block of a component plane. mask gets
  * bit k set for every nonzero zigzag coefficient k. */
 inline void dctQuantBlock(const int16_t *src, uint32_t stride, const float *recipT, const ZigZag &zig,
 						  int16_t *zz, uint64_t &mask)
 {
+	alignas(16) int16_t qf[64];
+#if defined(__aarch64__)
+	/* The whole block stays in registers: the version through a float
+	 * array spent ~140 ns a block, a third of all lossy time, mostly on
+	 * memory traffic and a scalar int16 -> float load. */
+	float32x4_t lo[8], hi[8];
+	for (int r = 0; r < 8; r++)
+	{
+		const int16x8_t v = vld1q_s16(src + r * stride);
+		lo[r] = vcvtq_f32_s32(vmovl_s16(vget_low_s16(v)));
+		hi[r] = vcvtq_f32_s32(vmovl_s16(vget_high_s16(v)));
+	}
+	aanColumnsV(lo);
+	aanColumnsV(hi);
+	/* transpose: rows 0-3 / 4-7 of the left and right halves */
+	transpose4(lo[0], lo[1], lo[2], lo[3]);
+	transpose4(hi[0], hi[1], hi[2], hi[3]);
+	transpose4(lo[4], lo[5], lo[6], lo[7]);
+	transpose4(hi[4], hi[5], hi[6], hi[7]);
+	float32x4_t a[8], b[8];   /* transposed rows: a = columns 0-3, b = 4-7 */
+	for (int i = 0; i < 4; i++)
+	{
+		a[i] = lo[i];
+		b[i] = lo[4 + i];
+		a[4 + i] = hi[i];
+		b[4 + i] = hi[4 + i];
+	}
+	aanColumnsV(a);
+	aanColumnsV(b);
+
+	/* round half away from zero: v + copysign(0.5, v), truncated; then
+	 * clamped (12-bit JPEG: AC size <= 14) */
+	const uint32x4_t signBit = vdupq_n_u32(0x80000000u);
+	const float32x4_t half = vdupq_n_f32(0.5f);
+	const int32x4_t lim = vdupq_n_s32(16383), nlim = vdupq_n_s32(-16383);
+	auto quant = [&](float32x4_t x, const float *rc) -> int32x4_t
+	{
+		const float32x4_t v = vmulq_f32(x, vld1q_f32(rc));
+		const float32x4_t h = vbslq_f32(signBit, v, half);
+		const int32x4_t q = vcvtq_s32_f32(vaddq_f32(v, h));
+		return vmaxq_s32(vminq_s32(q, lim), nlim);
+	};
+	for (int r = 0; r < 8; r++)
+	{
+		const int32x4_t q0 = quant(a[r], recipT + 8 * r);
+		const int32x4_t q1 = quant(b[r], recipT + 8 * r + 4);
+		vst1q_s16(qf + 8 * r, vcombine_s16(vmovn_s32(q0), vmovn_s32(q1)));
+	}
+#else
 	float blk[8][8];
 	for (int r = 0; r < 8; r++)
 		for (int k = 0; k < 8; k++)
@@ -726,7 +812,6 @@ inline void dctQuantBlock(const int16_t *src, uint32_t stride, const float *reci
 	aanColumns(blk);
 
 	/* round half away from zero, branch-free so it vectorises */
-	alignas(16) int16_t qf[64];
 	const float *flat = &blk[0][0];
 	for (int f = 0; f < 64; f++)
 	{
@@ -734,6 +819,7 @@ inline void dctQuantBlock(const int16_t *src, uint32_t stride, const float *reci
 		const int q = static_cast<int>(v + std::copysign(0.5f, v));
 		qf[f] = static_cast<int16_t>(std::min(std::max(q, -16383), 16383));  /* 12-bit JPEG: AC size <= 14 */
 	}
+#endif
 	zig.gather(qf, zz);
 	mask = nonzeroBits(zz);
 }
