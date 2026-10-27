@@ -39,6 +39,7 @@ public:
 	void resetFrameCount(){
 		timestamps.clear();
 		lost_frames_.store(0, std::memory_order_relaxed);
+		timeline_ = 0.0;
 		take_id_.fetch_add(1, std::memory_order_relaxed);
 		originationTimeCode.fill(0);
 		originationDate.fill(0);
@@ -94,19 +95,25 @@ public:
 	uint16_t samples_per_pixel;
 	uint8_t timecode[8];
 
-	/* Log a frame's sensor timestamp and count the frames the sensor
-	 * delivered between it and the last one that never reached us (the
-	 * pipeline had no free request for them). frame_duration_us is the
-	 * sensor's own period for this frame; 0 falls back to the take's
-	 * nominal rate. Called on the event loop, before EncodeBuffer2. */
+	/* Log a frame's sensor timestamp and count the frames missing from the
+	 * take's timeline before it: ones the sensor delivered that never
+	 * reached us (the pipeline had no free request), and, if the sensor
+	 * isn't running at the take's rate at all (a mode that can't reach it,
+	 * an exposure longer than the frame), the frames it never made. The
+	 * timeline advances by each gap over the sensor's own FrameDuration,
+	 * so 23.976 vs 23.9856 doesn't drift; it falls back to the nominal
+	 * period when FrameDuration is missing or more than 2% off it.
+	 * Called on the event loop, before EncodeBuffer2. */
 	void log_ts(int64_t ts, int64_t frame_duration_us = 0){
 		if (!timestamps.empty() && ts > timestamps.back()) {
-			const double period_ns = frame_duration_us > 0
-				? frame_duration_us * 1e3
-				: 1e9 * nominal_fps_den_ / nominal_fps_num_;
-			const long long steps = std::llround((ts - timestamps.back()) / period_ns);
-			if (steps > 1)
-				lost_frames_.fetch_add(static_cast<uint64_t>(steps - 1), std::memory_order_relaxed);
+			const double nominal_ns = 1e9 * nominal_fps_den_ / nominal_fps_num_;
+			double period_ns = frame_duration_us * 1e3;
+			if (period_ns <= 0 || std::fabs(period_ns / nominal_ns - 1.0) > 0.02)
+				period_ns = nominal_ns;
+			timeline_ += (ts - timestamps.back()) / period_ns;
+			const long long lost = std::llround(timeline_) - static_cast<long long>(timestamps.size());
+			if (lost > static_cast<long long>(lost_frames_.load(std::memory_order_relaxed)))
+				lost_frames_.store(static_cast<uint64_t>(lost), std::memory_order_relaxed);
 		}
 		timestamps.push_back(ts);
 	}
@@ -159,6 +166,7 @@ private:
     size_t                max_ram_buffers_{0}; /* hard cap calculated at setup */
     std::atomic<int>      write_errno_{0};
     std::atomic<uint64_t> lost_frames_{0};
+    double timeline_ = 0.0;   // this frame's place in the take, in frame periods (event loop only)
     std::atomic<uint32_t> take_id_{0};
     void reportWriteError(const std::string &filename, int err);
     std::mutex            ram_mtx_;
