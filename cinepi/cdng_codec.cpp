@@ -866,18 +866,18 @@ void lossyTile(const Source &s, const LogCurve &curve, const uint16_t *Q, const 
 	/* Blackmagic's split-row layout: component c holds column parity c; its
 	 * left half is the even Bayer rows and its right half the odd ones, so
 	 * each component row carries two Bayer rows of one colour pair. */
-	/* A tile wholly inside the frame's width reads the frame's rows in
-	 * place; one that sticks out past it is copied and padded first. */
+	/* A tile wholly inside the frame's width builds each 8x8 block straight
+	 * from the frame's rows just before its DCT (blockSrc below): a 960x720
+	 * tile's two planes (1.4 MB) don't fit a core's L2, so writing them out
+	 * and reading them back cost more than the lookups. A tile that sticks
+	 * out past the frame is copied, padded and planed as before. */
 	const bool inside = vw == tw;
 	auto bayerRow = [&](uint32_t y, std::vector<uint16_t> &copy) -> const uint16_t *
 	{
-		y = std::min(y, vh - 1);
-		if (inside)
-			return reinterpret_cast<const uint16_t *>(s.data + static_cast<size_t>(y0 + y) * s.stride) + x0;
-		loadRow(s, x0, y0 + y, tw, vw, copy.data());
+		loadRow(s, x0, y0 + std::min(y, vh - 1), tw, vw, copy.data());
 		return copy.data();
 	};
-	for (uint32_t j = 0; j < h; j++)
+	for (uint32_t j = 0; j < h && !inside; j++)
 	{
 		const uint16_t *ra = bayerRow(2 * j, rowA);
 		const uint16_t *rb = bayerRow(2 * j + 1, rowB);
@@ -903,8 +903,31 @@ void lossyTile(const Source &s, const LogCurve &curve, const uint16_t *Q, const 
 	ZigZag zig;
 	zig.init(zigzagT);
 
-	auto blockSrc = [&](int c, uint32_t b)
-	{ return plane[c].data() + static_cast<size_t>(b / bw) * 8 * tw + (b % bw) * 8; };
+	/* block b of component c, and its row stride */
+	auto blockSrc = [&](int c, uint32_t b, int16_t *tmp, uint32_t &stride) -> const int16_t *
+	{
+		if (!inside)
+		{
+			stride = tw;
+			return plane[c].data() + static_cast<size_t>(b / bw) * 8 * tw + (b % bw) * 8;
+		}
+		/* plane row j's left half is Bayer row 2j, its right half 2j + 1 */
+		const uint32_t j0 = (b / bw) * 8, xs = (b % bw) * 8;
+		const uint32_t half = xs >= hw ? 1 : 0, px = xs - half * hw;
+		for (uint32_t r = 0; r < 8; r++)
+		{
+			const uint32_t y = std::min(2 * (j0 + r) + half, vh - 1);
+			const uint16_t *row = reinterpret_cast<const uint16_t *>(s.data + static_cast<size_t>(y0 + y) * s.stride) +
+								  x0 + 2 * px + c;
+			int16_t *t = tmp + 8 * r;
+			for (int k = 0; k < 8; k++)
+				t[k] = static_cast<int16_t>(curve.fwd[row[2 * k] >> 4] - 2048);
+		}
+		stride = 8;
+		return tmp;
+	};
+	alignas(16) int16_t blockTmp[64];
+	uint32_t blockStride = 0;
 
 	LossyHuff own;
 	const LossyHuff *t = use;
@@ -931,7 +954,8 @@ void lossyTile(const Source &s, const LogCurve &curve, const uint16_t *Q, const 
 			for (uint32_t b = 0; b < nblk; b++)
 			{
 				int16_t *zz = coefC + static_cast<size_t>(b) * 64;
-				dctQuantBlock(blockSrc(c, b), tw, recipT, zig, zz, maskC[b]);
+				const int16_t *src = blockSrc(c, b, blockTmp, blockStride);
+				dctQuantBlock(src, blockStride, recipT, zig, zz, maskC[b]);
 				countBlock(zz, maskC[b], prevDc, dcFreq[c], acFreq[c]);
 			}
 			buildHuff(dcFreq[c], own.dc[c]);
@@ -979,7 +1003,8 @@ void lossyTile(const Source &s, const LogCurve &curve, const uint16_t *Q, const 
 			uint64_t mask;
 			for (uint32_t b = 0; b < nblk && !o.overflow; b++)
 			{
-				dctQuantBlock(blockSrc(c, b), tw, recipT, zig, zz, mask);
+				const int16_t *src = blockSrc(c, b, blockTmp, blockStride);
+				dctQuantBlock(src, blockStride, recipT, zig, zz, mask);
 				emitBlock(bwr, zz, mask, prevDc, t->dc[c], t->ac[c], acLut);
 			}
 		}
