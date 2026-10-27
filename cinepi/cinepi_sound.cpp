@@ -144,7 +144,10 @@ bool CinePISound::tryAudioConfig(const std::string& device, const std::string& f
         << " -f " << format
         << " -c " << channels
         << " -r " << rate
-        << " -d 1 -t raw";
+        // A tenth of a second proves the format opens and delivers; the
+        // whole second (-d 1) it used to record held up every camera start
+        // by ~1 s per working candidate.
+        << " -s " << std::max(1, rate / 10) << " -t raw -q";
 
     std::string stderr_one;
     int rc = run_with_stderr_capture(cmd.str(), stderr_one);
