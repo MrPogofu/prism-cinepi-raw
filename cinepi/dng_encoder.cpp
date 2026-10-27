@@ -261,6 +261,34 @@ static inline void pack_row_10bit(const uint16_t *src,
 /*  the time: the uncompressed 90 fps scope modes spent ~1.6 cores */
 /*  in the scalar loops.                                           */
 /* ────────────────────────────────────────────────────────────── */
+/* Frame buffers live in their own anonymous mappings, not the malloc heap.
+ * A compressed frame hands the unused tail of its buffer back with madvise,
+ * and a take that did that to heap memory died with "malloc assertion
+ * failure in sysmalloc" (2026-10-27). The mapping's first page records its
+ * size, so a buffer from an older take can be told apart and unmapped. */
+static constexpr size_t FRAME_HDR = 4096;
+
+static uint8_t *frameAlloc(size_t size)
+{
+    void *base = mmap(nullptr, size + FRAME_HDR, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED)
+        return nullptr;
+    *static_cast<size_t *>(base) = size;
+    return static_cast<uint8_t *>(base) + FRAME_HDR;
+}
+
+static size_t frameSize(const uint8_t *p)
+{
+    return *reinterpret_cast<const size_t *>(p - FRAME_HDR);
+}
+
+static void frameFree(uint8_t *p)
+{
+    if (p)
+        munmap(p - FRAME_HDR, frameSize(p) + FRAME_HDR);
+}
+
 static inline void pack_row_16to12(const uint16_t *src, uint8_t *dst, uint32_t width)
 {
     uint32_t x = 0;
@@ -1613,12 +1641,11 @@ void DngEncoder::encodeThread(int num)
 
         if (!mem_buf)
         {
-            if (posix_memalign(reinterpret_cast<void **>(&mem_buf),
-                               BLOCK_SIZE,
-                               dng_info.buffer_size) != 0)
+            mem_buf = frameAlloc(dng_info.buffer_size);
+            if (!mem_buf)
             {
                 /* Allocation failed – release the reserved permit */
-                perror("posix_memalign");
+                perror("mmap frame buffer");
                 {
                     std::lock_guard<std::mutex> lk(ram_mtx_);
                     if (ram_buffers_ > 0)
@@ -1892,10 +1919,7 @@ void DngEncoder::warmPool(size_t target)
         std::thread([stale = std::move(stale)] {
             setpriority(PRIO_PROCESS, 0, 10);
             for (auto *ptr : stale)
-                free(ptr);
-#ifdef __GLIBC__
-            malloc_trim(0);
-#endif
+                frameFree(ptr);
         }).detach();
 
     if (!target || stop_warm_.load() || warm_busy_.exchange(true))
@@ -1926,8 +1950,8 @@ void DngEncoder::warmPool(size_t target)
             }
             if (need && ram_bytes_.load() + target * size < max_ram_bytes_)
             {
-                uint8_t *b = nullptr;
-                if (posix_memalign(reinterpret_cast<void **>(&b), BLOCK_SIZE, size) != 0)
+                uint8_t *b = frameAlloc(size);
+                if (!b)
                     return;
                 std::memset(b, 0, size);   /* fault the pages in here, not on an encoder */
                 releasePooledBuffer(b);    /* into the pool (freed if the size moved on) */
@@ -1959,10 +1983,7 @@ void DngEncoder::trimPool()
     std::thread([spare = std::move(spare)] {
         setpriority(PRIO_PROCESS, 0, 10);
         for (auto *ptr : spare)
-            free(ptr);
-#ifdef __GLIBC__
-        malloc_trim(0);
-#endif
+            frameFree(ptr);
     }).detach();
 }
 
@@ -1993,11 +2014,7 @@ void DngEncoder::releasePooledBuffer(uint8_t *buffer)
     bool keep = false;
     {
         std::lock_guard<std::mutex> lock(buffer_pool_mutex_);
-#ifdef __GLIBC__
-        const size_t usable = malloc_usable_size(buffer);
-#else
-        const size_t usable = required_size;
-#endif
+        const size_t usable = frameSize(buffer);
         if (required_size && pooled_buffer_size_ == required_size && usable >= required_size)
         {
             buffer_pool_.push_back(buffer);
@@ -2005,7 +2022,7 @@ void DngEncoder::releasePooledBuffer(uint8_t *buffer)
         }
     }
     if (!keep)
-        free(buffer);
+        frameFree(buffer);
 }
 
 void DngEncoder::drainPooledBuffers()
@@ -2018,5 +2035,5 @@ void DngEncoder::drainPooledBuffers()
     }
 
     for (auto *ptr : buffers)
-        free(ptr);
+        frameFree(ptr);
 }
