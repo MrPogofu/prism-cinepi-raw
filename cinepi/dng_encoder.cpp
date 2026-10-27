@@ -1859,21 +1859,36 @@ void DngEncoder::warmPool(size_t target)
     warm_thread_ = std::thread([this, target, size, fps] {
         configureThreadContext("dng-warm", 0, 1, std::nullopt, 10);
         struct Done { std::atomic<bool> &b; ~Done() { b.store(false); } } done{ warm_busy_ };
-        /* two buffers a frame period: ahead of a take that outruns the disk
-         * by a frame per frame, without hogging memory bandwidth */
+        /* Keep `target` ready buffers ahead of the encoders for as long as
+         * the take keeps taking them, up to the pool's cap, at no more than
+         * two a frame period so it doesn't hog memory bandwidth. A fresh
+         * buffer faulted in (and page cache reclaimed for it) on an encoder
+         * mid-take still lost 2-7 frames at 4K 60 / scope 90 uncompressed
+         * when only the first second was warmed. Stops once nothing has
+         * been taken for 3 s. */
         const auto pace = std::chrono::microseconds(500000 / fps);
-        for (size_t made = 0; made < target && !stop_warm_.load(); made++)
+        auto idleSince = std::chrono::steady_clock::now();
+        for (size_t made = 0; made < max_ram_buffers_ && !stop_warm_.load();)
         {
+            bool need;
             {
                 std::lock_guard<std::mutex> lock(buffer_pool_mutex_);
-                if (pooled_buffer_size_ != size || buffer_pool_.size() >= target)
+                if (pooled_buffer_size_ != size)
                     return;
+                need = buffer_pool_.size() < target;
             }
-            uint8_t *b = nullptr;
-            if (posix_memalign(reinterpret_cast<void **>(&b), BLOCK_SIZE, size) != 0)
+            if (need && ram_buffers_.load() + target < max_ram_buffers_)
+            {
+                uint8_t *b = nullptr;
+                if (posix_memalign(reinterpret_cast<void **>(&b), BLOCK_SIZE, size) != 0)
+                    return;
+                std::memset(b, 0, size);   /* fault the pages in here, not on an encoder */
+                releasePooledBuffer(b);    /* into the pool (freed if the size moved on) */
+                made++;
+                idleSince = std::chrono::steady_clock::now();
+            }
+            else if (std::chrono::steady_clock::now() - idleSince > std::chrono::seconds(3))
                 return;
-            std::memset(b, 0, size);   /* fault the pages in here, not on an encoder */
-            releasePooledBuffer(b);    /* into the pool (freed if the size moved on) */
             std::this_thread::sleep_for(pace);
         }
     });
