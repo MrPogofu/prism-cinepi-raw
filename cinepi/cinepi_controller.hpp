@@ -63,6 +63,7 @@ class CinePIController : public CinePIState
         static constexpr std::chrono::milliseconds kStatsInterval{100};
         std::chrono::steady_clock::time_point last_stats_pub_{};
         unsigned int last_stats_frames_ = 0;
+        uint64_t last_stats_lost_ = 0;
 
         void start(){
             redis_ = std::make_unique<sw::redis::Redis>(options_->redis.value_or(REDIS_DEFAULT));

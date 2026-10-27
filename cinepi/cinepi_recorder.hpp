@@ -75,15 +75,8 @@ public:
 		auto fd = completed_request->metadata.get(controls::FrameDuration);
 		int64_t frameduration_us = fd ? *fd : 0;
 
-		float fps_measured = 1000000000.0/(timestamp_ns-last_timestamp_ns);
-		float fps_setting  = 1000000.0/frameduration_us;
-
-		if(abs(fps_measured - fps_setting) > 1){
-			LOG(1,"Frame Drop!!!!!     FPS measured:"  << fps_measured<< " FPS settings:" << fps_setting);
-		}
-
 		last_timestamp_ns = timestamp_ns;
-		encoder_->log_ts(timestamp_ns);
+		encoder_->log_ts(timestamp_ns, frameduration_us);
 		{
 			std::lock_guard<std::mutex> lock(encode_buffer_queue_mutex_);
 			encode_buffer_queue_.push(completed_request); // creates a new reference

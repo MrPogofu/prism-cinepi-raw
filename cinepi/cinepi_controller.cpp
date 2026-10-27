@@ -292,21 +292,21 @@ void CinePIController::process(CompletedRequestPtr &completed_request)
     /*                                                                */
     /*  Every publish fans out through CineMate's listener and its    */
     /*  key-change handlers; at 43 fps that was a large share of the  */
-    /*  CPU the camera has. A frame that is off rate by more than     */
-    /*  1 fps is always sent, so CineMate's drop detection, which     */
-    /*  looks at each message's framerate, still sees every one.      */
-    /*  So are a count reset and a take's first frame: take_still()   */
-    /*  stops as soon as it sees framecount reach 1.                  */
+    /*  CPU the camera has. A change in the take's lost-frame count   */
+    /*  is always sent, so CineMate's DROP alert reacts straight      */
+    /*  away. So are a count reset and a take's first frame:          */
+    /*  take_still() stops as soon as it sees framecount reach 1.     */
     /* ────────────────────────────────────────────────────────────── */
     const auto now = std::chrono::steady_clock::now();
     const unsigned int frames = app_->GetEncoder()->getFrameCount();
-    const float target_fps = options_->framerate.value_or(0.0f);
-    const bool off_rate = target_fps > 0.0f &&
-                          std::fabs(completed_request->framerate - target_fps) > 1.0f;
-    const bool due = off_rate || frames < last_stats_frames_ ||
+    /* frames the sensor delivered that never reached the take, counted
+       from gaps in the sensor timestamps (see DngEncoder::log_ts) */
+    const uint64_t lost = app_->GetEncoder()->lostFrames();
+    const bool due = lost != last_stats_lost_ || frames < last_stats_frames_ ||
                      (frames > 0 && last_stats_frames_ == 0) ||
                      now - last_stats_pub_ >= kStatsInterval;
     last_stats_frames_ = frames;
+    last_stats_lost_ = lost;
     if (!due)
         return;
     last_stats_pub_ = now;
@@ -316,6 +316,7 @@ void CinePIController::process(CompletedRequestPtr &completed_request)
     data["colorTemp"]  = info.colorTemp;
     data["focus"]      = info.focus;
     data["frameCount"] = frames;
+    data["lostFrames"] = static_cast<Json::UInt64>(lost);
     data["bufferSize"] = app_->GetEncoder()->bufferSize();
     data["timestamp"]  = static_cast<Json::Int64>(epoch_ns);   // ← TOD ns
     redis_->publish(CHANNEL_STATS, data.toStyledString());

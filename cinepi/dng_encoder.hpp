@@ -12,6 +12,7 @@
 #include <memory> // for std::shared_ptr
 #include <string>
 #include <atomic>
+#include <cmath>
 #include <optional>
 
 #include <spdlog/spdlog.h>
@@ -37,6 +38,7 @@ public:
 	void EncodeBuffer2(int fd, size_t size, void *mem, StreamInfo const &info, size_t losize, void *lomem, StreamInfo const &loinfo, int64_t timestamp_us, CompletedRequest::ControlList const &metadata);
 	void resetFrameCount(){
 		timestamps.clear();
+		lost_frames_.store(0, std::memory_order_relaxed);
 		originationTimeCode.fill(0);
 		originationDate.fill(0);
 		tc_start_frames_ = -1;
@@ -77,7 +79,8 @@ public:
 		size_t losize,
 		const libcamera::ControlList &metadata,
 		int64_t timestamp_us,
-		uint64_t fn);
+		uint64_t fn,
+		uint64_t lost = 0);
 
 	int bufferSize(){
 		return disk_buffer_.size();
@@ -90,9 +93,24 @@ public:
 	uint16_t samples_per_pixel;
 	uint8_t timecode[8];
 
-	void log_ts(int64_t ts){
+	/* Log a frame's sensor timestamp and count the frames the sensor
+	 * delivered between it and the last one that never reached us (the
+	 * pipeline had no free request for them). frame_duration_us is the
+	 * sensor's own period for this frame; 0 falls back to the take's
+	 * nominal rate. Called on the event loop, before EncodeBuffer2. */
+	void log_ts(int64_t ts, int64_t frame_duration_us = 0){
+		if (!timestamps.empty() && ts > timestamps.back()) {
+			const double period_ns = frame_duration_us > 0
+				? frame_duration_us * 1e3
+				: 1e9 * nominal_fps_den_ / nominal_fps_num_;
+			const long long steps = std::llround((ts - timestamps.back()) / period_ns);
+			if (steps > 1)
+				lost_frames_.fetch_add(static_cast<uint64_t>(steps - 1), std::memory_order_relaxed);
+		}
 		timestamps.push_back(ts);
 	}
+	/* Frames lost so far in this take. */
+	uint64_t lostFrames() const { return lost_frames_.load(std::memory_order_relaxed); }
 
 	void setup_encoder(libcamera::StreamConfiguration const &cfg, libcamera::StreamConfiguration const &lo_cfg, CompletedRequest::ControlList const &metadata);
 	bool initialized(){
@@ -136,6 +154,7 @@ private:
     std::atomic<size_t>   ram_buffers_{0};   /* # TIFF blocks living in RAM   */
     size_t                max_ram_buffers_{0}; /* hard cap calculated at setup */
     std::atomic<int>      write_errno_{0};
+    std::atomic<uint64_t> lost_frames_{0};
     void reportWriteError(const std::string &filename, int err);
     std::mutex            ram_mtx_;
     std::condition_variable ram_cv_;
@@ -281,6 +300,7 @@ private:
 		CompletedRequest::ControlList met;
 		int64_t timestamp_us;
 		uint64_t index;
+		uint64_t lost;   // frames lost in the take up to and including this one
 	};
 	std::queue<EncodeItem> encode_queue_;
 	std::mutex encode_mutex_;

@@ -561,7 +561,8 @@ void DngEncoder::EncodeBuffer2(int fd, size_t size, void *mem, StreamInfo const 
             originationDate[2] = static_cast<uint16_t>(lt.tm_mday);
         }
 
-        EncodeItem item = { mem, size, info, lomem, losize, loinfo, thumb, metadata, timestamp_us, index_++ };
+        EncodeItem item = { mem, size, info, lomem, losize, loinfo, thumb, metadata, timestamp_us, index_++,
+                            lost_frames_.load(std::memory_order_relaxed) };
         encode_queue_.push(item);
         encode_cond_var_.notify_one();
     }
@@ -807,7 +808,8 @@ size_t DngEncoder::dng_save([[maybe_unused]] int                /*thread_num*/,
                             size_t                              losize,
                             const libcamera::ControlList       &metadata,
                             int64_t                             timestamp_us,
-                            uint64_t                            fn)
+                            uint64_t                            fn,
+                            uint64_t                            lost)
 {
     /* ──  Memory writer / TIFF header  ────────────────────────── */
     MemoryBuffer buf{const_cast<uint8_t*>(mem_buf), 0, 0,
@@ -1167,9 +1169,11 @@ size_t DngEncoder::dng_save([[maybe_unused]] int                /*thread_num*/,
     struct tm lt_buf;
     struct tm *lt = localtime_r(&tv.tv_sec, &lt_buf);
 
-    /* Consecutive timecode from the take's first frame (see EncodeBuffer2) */
+    /* Timecode from the take's first frame (see EncodeBuffer2), counting
+       the frames lost before this one, so a gap in the take is a gap in
+       the timecode. File numbers stay consecutive. */
     uint8_t tc[8];
-    timecodeForIndex(fn, tc);
+    timecodeForIndex(fn + lost, tc);
 
     /* FrameRate tag: the rate the take plays back at, not the measured one */
     fpsRat[0] = nominal_fps_num_;
@@ -1234,6 +1238,8 @@ size_t DngEncoder::dng_save([[maybe_unused]] int                /*thread_num*/,
     if (tiled)
         desc << " | " << (lossy ? "Lossy " + std::to_string(take_compression_) + ":1"
                                 : std::string("Lossless"));
+    /* frames lost so far in the take; also tells PLAY the timecode counts them */
+    desc << " | Lost " << lost;
 
     /* ──  6.  Build main IFD-0  ──────────────────────────────── */
     IFDBuilder ifd(info.width, info.height);
@@ -1536,11 +1542,12 @@ void DngEncoder::encodeThread(int num)
                                 : (size_t)encode_item.loinfo.width * encode_item.loinfo.height,
             encode_item.met,
             encode_item.timestamp_us,
-            encode_item.index);
+            encode_item.index,
+            encode_item.lost);
 
         /* convert BCD timecode to string right after dng_save */
         uint8_t tc_bcd[8];
-        timecodeForIndex(encode_item.index, tc_bcd);
+        timecodeForIndex(encode_item.index + encode_item.lost, tc_bcd);
         int hour  = ((tc_bcd[3] >> 4) & 0xF) * 10 + (tc_bcd[3] & 0xF);
         int minute= ((tc_bcd[2] >> 4) & 0xF) * 10 + (tc_bcd[2] & 0xF);
         int second= ((tc_bcd[1] >> 4) & 0xF) * 10 + (tc_bcd[1] & 0xF);
