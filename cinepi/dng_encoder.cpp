@@ -885,7 +885,10 @@ void DngEncoder::setup_encoder(const libcamera::StreamConfiguration &cfg,
 
     console->info("RAM pool: up to {} frames  (~{} MB)",
                   max_ram_buffers_, (max_ram_buffers_ * dng_info.buffer_size) >> 20);
-    warmPool(std::min<size_t>(max_ram_buffers_ / 2,
+    /* Only uncompressed takes outrun the disk at speed; a compressed take
+     * lost frames at its start to the warm-up's zeroing, so it skips it. */
+    if (!take_compression_)
+        warmPool(std::min<size_t>(max_ram_buffers_ / 2,
                               std::max<int32_t>(24, (nominal_fps_num_ + nominal_fps_den_ - 1) / nominal_fps_den_)));
 
 
@@ -1813,9 +1816,12 @@ void DngEncoder::clearPool()
 /* A take whose frames outrun the disk needs a new frame buffer for every
  * frame, and the kernel faults in and zeroes a new buffer's pages on the
  * encoder thread, mid-take. The first take after the frame size changed (an
- * empty pool) lost a few frames that way at 4K 60 uncompressed. So at each
- * take start a low-priority thread fills the pool up to `target` ready
- * buffers (about a second of frames) on whatever CPU is spare. */
+ * empty pool) lost a few frames that way at 4K 60 uncompressed. So at the
+ * start of an uncompressed take a low-priority thread fills the pool up to
+ * `target` ready buffers (about a second of frames) on whatever CPU is
+ * spare. Zeroing that much at once costs memory bandwidth, which a
+ * compressed take at 60-90 fps can't spare (it lost 9-16 early frames),
+ * and those keep up with the disk anyway, so they don't warm. */
 void DngEncoder::warmPool(size_t target)
 {
     /* runs on the event loop at take start: never wait for a previous
