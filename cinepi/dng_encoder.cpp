@@ -863,7 +863,7 @@ void DngEncoder::setup_encoder(const libcamera::StreamConfiguration &cfg,
                                  nominal_fps_num_ / std::max<int32_t>(1, nominal_fps_den_) / 1e6;
         const double lossyMax = cdng::lossyMaxMpx(mode);
         bool tooFast = false;
-        if (mode > 1 && mpxPerSec > lossyMax)
+        if (mode > 1 && mpxPerSec > lossyMax && options_->lossy_fallback)
         {
             tooFast = true;
             mode = 1;

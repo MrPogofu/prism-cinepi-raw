@@ -36,6 +36,7 @@ struct RawOptions : public VideoOptions
     /* ─── capture parameters ──────────────────────────────────── */
     bool        awbEn{};
     int         compression{};
+    bool        lossy_fallback{true};   /* Redis lossy_fallback=0: lossy above its limit stays lossy (testing) */
     int         thumbnail{};
     int         thumbnailSize{};
     uint16_t    rawCrop[4]{};

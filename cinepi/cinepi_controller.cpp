@@ -484,6 +484,12 @@ void CinePIController::mainThread(){
                 // next take starts (DngEncoder::setup_encoder).
             }
         }},
+        // Testing only: "0" lets a lossy ratio run above its pixel-rate
+        // limit instead of falling back to lossless, to measure the limit.
+        { "lossy_fallback", [this](const std::optional<std::string>& r) {
+            options_->lossy_fallback = !r || *r != "0";
+            console->info("lossy fallback {}", options_->lossy_fallback ? "on" : "OFF (testing)");
+        }},
         { "clean_preview", [this](const std::optional<std::string>& r) {
             if(r) {
                 Preview::clean_layout = (*r == "1");
