@@ -99,11 +99,14 @@ private:
 	bool probeMode(drmModeModeInfo &mode);
 	void applyMode(drmModeModeInfo const &mode);
 	void updateLayout();
+	void addPrimaryPlane(drmModeAtomicReqPtr req);
+	void applyClean(bool clean);
 	void hotplugThread();
 	uint32_t propId(uint32_t obj, uint32_t type, char const *name);
 
 	bool fit_enabled_ = false;
 	bool first_fit_ = true;
+	bool clean_applied_ = false; // Preview::clean_layout as last put on screen
 	uint32_t primaryPlaneId_ = 0;
 	uint32_t guiFbId_ = 0;
 	unsigned int gui_width_ = 0, gui_height_ = 0;
@@ -456,7 +459,16 @@ DrmPreview::DrmPreview(Options const *options,
 		height_ = screen_height_;
 	}
 
+	// Without display fitting the "GUI" is just the screen, 1:1.
+	req_x_ = x_;
+	req_y_ = y_;
+	req_width_ = width_;
+	req_height_ = height_;
+	gui_width_ = screen_width_;
+	gui_height_ = screen_height_;
+	clean_applied_ = Preview::clean_layout;
 	setupDisplayFit();
+	updateLayout();
 }
 
 DrmPreview::~DrmPreview()
@@ -615,11 +627,19 @@ bool DrmPreview::probeMode(drmModeModeInfo &mode)
 
 void DrmPreview::updateLayout()
 {
-	if (!screen_width_ || !screen_height_)
+	if (!screen_width_ || !screen_height_ || !gui_width_ || !gui_height_)
 		return;
 	scale_ = std::min((double)screen_width_ / gui_width_, (double)screen_height_ / gui_height_);
 	off_x_ = (screen_width_ - (unsigned int)std::lround(gui_width_ * scale_)) / 2;
 	off_y_ = (screen_height_ - (unsigned int)std::lround(gui_height_ * scale_)) / 2;
+	if (clean_applied_)
+	{
+		// Whole screen; Show() letterboxes to the frame's aspect ratio.
+		x_ = y_ = 0;
+		width_ = screen_width_;
+		height_ = screen_height_;
+		return;
+	}
 	x_ = off_x_ + std::lround(req_x_ * scale_);
 	y_ = off_y_ + std::lround(req_y_ * scale_);
 	width_ = std::lround(req_width_ * scale_);
@@ -631,7 +651,7 @@ void DrmPreview::updateLayout()
  * the normal case of a camera booted on the monitor it is still using. */
 void DrmPreview::applyMode(drmModeModeInfo const &mode)
 {
-	bool same_mode = false, gui_on_primary = false;
+	bool same_mode = false, primary_ok = false;
 	if (drmModeCrtc *crtc = drmModeGetCrtc(drmfd_, crtcId_))
 	{
 		drmModeModeInfo const &cur = crtc->mode;
@@ -642,7 +662,8 @@ void DrmPreview::applyMode(drmModeModeInfo const &mode)
 	}
 	if (drmModePlanePtr plane = drmModeGetPlane(drmfd_, primaryPlaneId_))
 	{
-		gui_on_primary = plane->fb_id == guiFbId_ && plane->crtc_id == crtcId_;
+		primary_ok = clean_applied_ ? plane->fb_id == 0
+									: plane->fb_id == guiFbId_ && plane->crtc_id == crtcId_;
 		drmModeFreePlane(plane);
 	}
 
@@ -656,7 +677,7 @@ void DrmPreview::applyMode(drmModeModeInfo const &mode)
 	// right when fb0 is exactly the screen size, or when we placed it.
 	bool identity = mode.hdisplay == gui_width_ && mode.vdisplay == gui_height_;
 	bool placed_by_us = scale_ == old_scale && off_x_ == old_x && off_y_ == old_y && !first_fit_;
-	if (same_mode && gui_on_primary && (identity || placed_by_us))
+	if (same_mode && primary_ok && (clean_applied_ || identity || placed_by_us))
 	{
 		first_fit_ = false;
 		return;
@@ -681,16 +702,7 @@ void DrmPreview::applyMode(drmModeModeInfo const &mode)
 	add(crtcId_, DRM_MODE_OBJECT_CRTC, "MODE_ID", blob);
 	add(crtcId_, DRM_MODE_OBJECT_CRTC, "ACTIVE", 1);
 	add(conn_obj, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID", crtcId_);
-	add(primaryPlaneId_, DRM_MODE_OBJECT_PLANE, "FB_ID", guiFbId_);
-	add(primaryPlaneId_, DRM_MODE_OBJECT_PLANE, "CRTC_ID", crtcId_);
-	add(primaryPlaneId_, DRM_MODE_OBJECT_PLANE, "SRC_X", 0);
-	add(primaryPlaneId_, DRM_MODE_OBJECT_PLANE, "SRC_Y", 0);
-	add(primaryPlaneId_, DRM_MODE_OBJECT_PLANE, "SRC_W", (uint64_t)gui_width_ << 16);
-	add(primaryPlaneId_, DRM_MODE_OBJECT_PLANE, "SRC_H", (uint64_t)gui_height_ << 16);
-	add(primaryPlaneId_, DRM_MODE_OBJECT_PLANE, "CRTC_X", off_x_);
-	add(primaryPlaneId_, DRM_MODE_OBJECT_PLANE, "CRTC_Y", off_y_);
-	add(primaryPlaneId_, DRM_MODE_OBJECT_PLANE, "CRTC_W", dst_w);
-	add(primaryPlaneId_, DRM_MODE_OBJECT_PLANE, "CRTC_H", dst_h);
+	addPrimaryPlane(req);
 	// Take the preview off until the next frame puts it in its new place.
 	add(planeId_, DRM_MODE_OBJECT_PLANE, "FB_ID", 0);
 	add(planeId_, DRM_MODE_OBJECT_PLANE, "CRTC_ID", 0);
@@ -708,6 +720,48 @@ void DrmPreview::applyMode(drmModeModeInfo const &mode)
 									 << "+" << off_x_ << "+" << off_y_ << ", preview " << width_ << "x" << height_
 									 << "+" << x_ << "+" << y_);
 	first_fit_ = false;
+}
+
+/* The GUI plane: fb0 scaled into place, or off for clean HDMI, so the
+ * letterbox bars round a non-16:9 picture are black whatever is in fb0. */
+void DrmPreview::addPrimaryPlane(drmModeAtomicReqPtr req)
+{
+	auto add = [&](char const *name, uint64_t value) {
+		if (uint32_t id = propId(primaryPlaneId_, DRM_MODE_OBJECT_PLANE, name))
+			drmModeAtomicAddProperty(req, primaryPlaneId_, id, value);
+	};
+	if (clean_applied_)
+	{
+		add("FB_ID", 0);
+		add("CRTC_ID", 0);
+		return;
+	}
+	add("FB_ID", guiFbId_);
+	add("CRTC_ID", crtcId_);
+	add("SRC_X", 0);
+	add("SRC_Y", 0);
+	add("SRC_W", (uint64_t)gui_width_ << 16);
+	add("SRC_H", (uint64_t)gui_height_ << 16);
+	add("CRTC_X", off_x_);
+	add("CRTC_Y", off_y_);
+	add("CRTC_W", std::lround(gui_width_ * scale_));
+	add("CRTC_H", std::lround(gui_height_ * scale_));
+}
+
+void DrmPreview::applyClean(bool clean)
+{
+	clean_applied_ = clean;
+	updateLayout();
+	if (fit_enabled_)
+	{
+		drmModeAtomicReqPtr req = drmModeAtomicAlloc();
+		addPrimaryPlane(req);
+		if (drmModeAtomicCommit(drmfd_, req, 0, nullptr))
+			LOG(1, "DrmPreview: switching the GUI plane " << (clean ? "off" : "on") << " failed: " << ERRSTR);
+		drmModeAtomicFree(req);
+	}
+	LOG(1, "DrmPreview: clean HDMI " << (clean ? "on" : "off") << ", preview " << width_ << "x" << height_ << "+"
+								   << x_ << "+" << y_);
 }
 
 void DrmPreview::setupDisplayFit()
@@ -907,6 +961,8 @@ void DrmPreview::Show(int fd, libcamera::Span<uint8_t> span, StreamInfo const &i
 		if (mode)
 			applyMode(*mode);
 	}
+	if (Preview::clean_layout != clean_applied_)
+		applyClean(Preview::clean_layout);
 
 	Buffer &buffer = buffers_[fd];
 	if (buffer.fd == -1)

@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <string>
 
@@ -37,6 +38,11 @@ public:
 	virtual bool Quit() { return false; }
 	// Return the maximum image size allowed.
 	virtual void MaxImageSize(unsigned int &w, unsigned int &h) const = 0;
+
+	// Clean HDMI: just the picture, full screen, with no GUI round it (for a
+	// capture card). Set from --clean-hdmi and the clean_preview Redis key;
+	// the preview picks it up on its next frame.
+	static std::atomic<bool> clean_layout;
 
 protected:
 	DoneCallback done_callback_;

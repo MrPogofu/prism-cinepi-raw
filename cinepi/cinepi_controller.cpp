@@ -1,4 +1,5 @@
 #include "cinepi_controller.hpp"
+#include "preview/preview.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -476,6 +477,12 @@ void CinePIController::mainThread(){
                 options_->compression = compression_;
                 // No camera restart: the encoder picks this up when the
                 // next take starts (DngEncoder::setup_encoder).
+            }
+        }},
+        { "clean_preview", [this](const std::optional<std::string>& r) {
+            if(r) {
+                Preview::clean_layout = (*r == "1");
+                console->info("⇢ clean HDMI {}", Preview::clean_layout ? "on" : "off");
             }
         }},
         { "lv_zoom", [this](const std::optional<std::string>& r) {

@@ -9,6 +9,8 @@
 
 #include "preview.hpp"
 
+std::atomic<bool> Preview::clean_layout{false};
+
 Preview *make_null_preview(Options const *options);
 Preview *make_egl_preview(Options const *options);
 Preview *make_drm_preview(Options const *options);

@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "core/rpicam_app.hpp"
+#include "preview/preview.hpp"
 
 using namespace boost::program_options;
 
@@ -490,6 +491,11 @@ bool CinePiOptions::Parse(int argc, char *argv[])
                         if (i + 1 >= argc)
                                 throw std::runtime_error("--disk-nice requires a value");
                         RawOptions::disk_nice = parseNiceValue("--disk-nice", argv[++i]);
+                        continue;
+                }
+
+                if (arg == "--clean-hdmi") {
+                        Preview::clean_layout = true;
                         continue;
                 }
 
