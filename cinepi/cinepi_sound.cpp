@@ -123,12 +123,10 @@ CinePISound::~CinePISound() {
 }
 
 void CinePISound::start() {
-    detectRecordingDevices();
-    if (canRecordAudio)
-        parseHardwareParams();
-    if (!canRecordAudio)
-        console->warn("start(): no usable microphone yet; waiting for one to appear");
-
+    // The microphone is found and probed on the sound thread: the Codec
+    // Zero takes ~1 s to deliver its first samples after power-on, and the
+    // camera's start used to wait for it. The capture thread opens the
+    // device once it is known, long before a take can start.
     sound_thread_   = std::thread(&CinePISound::soundThread, this);
     capture_thread_ = std::thread(&CinePISound::captureThread, this);
     writer_thread_  = std::thread(&CinePISound::writerThread, this);
@@ -1065,6 +1063,11 @@ void CinePISound::finalise(Take &take)
 /* ─────────────────────────────── housekeeping ─────────────────────────────── */
 
 void CinePISound::soundThread() {
+    detectRecordingDevices();
+    if (canRecordAudio)
+        parseHardwareParams();
+    if (!canRecordAudio)
+        console->warn("start(): no usable microphone yet; waiting for one to appear");
     init_udev();
 
     while (!abortThread_) {
