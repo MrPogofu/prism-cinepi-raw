@@ -9,6 +9,10 @@
 #include <cmath>
 #include <cstring>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 namespace cdng
 {
 
@@ -263,6 +267,49 @@ inline void emitRow(BitWriter &bw, const int16_t *d, uint32_t tw, const Lossless
 		}
 }
 
+/* Code and length of every difference a sample of 12 bits or fewer can
+ * produce, per component: one lookup per sample instead of abs, clz and the
+ * magnitude mask. 80 KB, so it lives per thread and is refilled per tile. */
+struct LosslessLut
+{
+	static constexpr int kRange = 4096;   /* differences are -4095..4095 */
+	uint32_t code[2][2 * kRange];
+	uint8_t len[2][2 * kRange];
+
+	void fill(const LosslessCodes &t)
+	{
+		for (int c = 0; c < 2; c++)
+			for (int v = 1 - kRange; v < kRange; v++)
+			{
+				const int k = nbits(static_cast<uint32_t>(std::abs(v)));
+				const int e = t.extra[k];
+				const uint32_t mag = static_cast<uint32_t>(v + (v >> 31)) & ((1u << e) - 1u);
+				code[c][v + kRange] = t.code[c][k] | mag;
+				len[c][v + kRange] = t.len[c][k];
+			}
+	}
+};
+
+/* emitRow for <= 12-bit samples: a sample pair goes out in one put() when
+ * its codes fit in 32 bits, which they nearly always do. */
+inline void emitRowLut(BitWriter &bw, const int16_t *d, uint32_t tw, const LosslessLut &t)
+{
+	const uint32_t *c0 = t.code[0] + LosslessLut::kRange, *c1 = t.code[1] + LosslessLut::kRange;
+	const uint8_t *l0 = t.len[0] + LosslessLut::kRange, *l1 = t.len[1] + LosslessLut::kRange;
+	for (uint32_t x = 0; x < tw; x += 2)
+	{
+		const int a = d[x], b = d[x + 1];
+		const int la = l0[a], lb = l1[b];
+		if (la + lb <= 32)
+			bw.put((c0[a] << lb) | c1[b], la + lb);
+		else
+		{
+			bw.put(c0[a], la);
+			bw.put(c1[b], lb);
+		}
+	}
+}
+
 /* use: carried tables (one pass); otherwise the tile's own statistics pick
  * the tables (two passes) and, if build is given, they are also returned
  * for later frames. Every category is seeded, so carried tables can code
@@ -341,6 +388,18 @@ void losslessTile(const Source &s, unsigned bits, uint32_t x0, uint32_t y0, uint
 	o.u8(1); o.u8(0); o.u8(0);                                  /* Ss=1 (predictor), Se, AhAl */
 
 	const LosslessCodes codes(h);
+	thread_local LosslessLut lutTls;
+	LosslessLut &lut = lutTls;
+	const bool useLut = bits <= 12;
+	if (useLut)
+		lut.fill(codes);
+	auto emit = [&](BitWriter &bw, const int16_t *d)
+	{
+		if (useLut)
+			emitRowLut(bw, d, tw, lut);
+		else
+			emitRow(bw, d, tw, codes);
+	};
 	{
 		BitWriter bw(o);
 		if (use)
@@ -354,13 +413,13 @@ void losslessTile(const Source &s, unsigned bits, uint32_t x0, uint32_t y0, uint
 			{
 				loadShifted(y, cur);
 				predictRow(cur, prev, y == 0, bits, tw, rowDiff);
-				emitRow(bw, rowDiff, tw, codes);
+				emit(bw, rowDiff);
 				std::swap(cur, prev);
 			}
 		}
 		else
 			for (uint32_t y = 0; y < th && !o.overflow; y++)
-				emitRow(bw, diff.data() + static_cast<size_t>(y) * tw, tw, codes);
+				emit(bw, diff.data() + static_cast<size_t>(y) * tw);
 		bw.flush();
 	}
 	o.u8(0xFF); o.u8(0xD9);                                     /* EOI */
@@ -429,6 +488,92 @@ inline void aanColumns(float (&r)[8][8])
 	}
 }
 
+#if defined(__aarch64__)
+inline void transpose4(float32x4_t &a, float32x4_t &b, float32x4_t &c, float32x4_t &d)
+{
+	const float32x4_t t0 = vtrn1q_f32(a, b), t1 = vtrn2q_f32(a, b);
+	const float32x4_t t2 = vtrn1q_f32(c, d), t3 = vtrn2q_f32(c, d);
+	a = vreinterpretq_f32_f64(vtrn1q_f64(vreinterpretq_f64_f32(t0), vreinterpretq_f64_f32(t2)));
+	b = vreinterpretq_f32_f64(vtrn1q_f64(vreinterpretq_f64_f32(t1), vreinterpretq_f64_f32(t3)));
+	c = vreinterpretq_f32_f64(vtrn2q_f64(vreinterpretq_f64_f32(t0), vreinterpretq_f64_f32(t2)));
+	d = vreinterpretq_f32_f64(vtrn2q_f64(vreinterpretq_f64_f32(t1), vreinterpretq_f64_f32(t3)));
+}
+
+/* in registers: four 4x4 transposes, the off-diagonal pair swapped */
+inline void transpose8(float (&r)[8][8])
+{
+	float32x4_t lo[8], hi[8];
+	for (int i = 0; i < 8; i++)
+	{
+		lo[i] = vld1q_f32(&r[i][0]);
+		hi[i] = vld1q_f32(&r[i][4]);
+	}
+	transpose4(lo[0], lo[1], lo[2], lo[3]);
+	transpose4(hi[0], hi[1], hi[2], hi[3]);
+	transpose4(lo[4], lo[5], lo[6], lo[7]);
+	transpose4(hi[4], hi[5], hi[6], hi[7]);
+	for (int i = 0; i < 4; i++)
+	{
+		vst1q_f32(&r[i][0], lo[i]);
+		vst1q_f32(&r[i][4], lo[4 + i]);
+		vst1q_f32(&r[4 + i][0], hi[i]);
+		vst1q_f32(&r[4 + i][4], hi[4 + i]);
+	}
+}
+
+/* Zigzag order for the DCT's transposed output: zz[k] = q[t[k]]. On NEON the
+ * 64 coefficients are split into low and high bytes, each half put in
+ * zigzag order by one 64-byte table lookup per 16, and zipped back. */
+struct ZigZag
+{
+	int t[64];
+	uint8x16x4_t idx;
+	void init(const int *order)
+	{
+		uint8_t b[64];
+		for (int k = 0; k < 64; k++)
+		{
+			t[k] = order[k];
+			b[k] = static_cast<uint8_t>(order[k]);
+		}
+		for (int i = 0; i < 4; i++)
+			idx.val[i] = vld1q_u8(b + 16 * i);
+	}
+	inline void gather(const int16_t *q, int16_t *zz) const
+	{
+		uint8x16x4_t lo, hi;
+		for (int i = 0; i < 4; i++)
+		{
+			const uint8x16_t a = vld1q_u8(reinterpret_cast<const uint8_t *>(q + 16 * i));
+			const uint8x16_t b = vld1q_u8(reinterpret_cast<const uint8_t *>(q + 16 * i + 8));
+			lo.val[i] = vuzp1q_u8(a, b);
+			hi.val[i] = vuzp2q_u8(a, b);
+		}
+		for (int i = 0; i < 4; i++)
+		{
+			const uint8x16_t l = vqtbl4q_u8(lo, idx.val[i]);
+			const uint8x16_t h = vqtbl4q_u8(hi, idx.val[i]);
+			vst1q_u8(reinterpret_cast<uint8_t *>(zz + 16 * i), vzip1q_u8(l, h));
+			vst1q_u8(reinterpret_cast<uint8_t *>(zz + 16 * i + 8), vzip2q_u8(l, h));
+		}
+	}
+};
+
+/* bit f set for every nonzero q[f] */
+inline uint64_t nonzeroBits(const int16_t *q)
+{
+	static const uint8_t kWeights[8] = { 1, 2, 4, 8, 16, 32, 64, 128 };
+	const uint8x8_t w = vld1_u8(kWeights);
+	uint64_t m = 0;
+	for (int r = 0; r < 8; r++)
+	{
+		const int16x8_t v = vld1q_s16(q + 8 * r);
+		const uint8x8_t nz = vmovn_u16(vtstq_s16(v, v));
+		m |= static_cast<uint64_t>(vaddv_u8(vand_u8(nz, w))) << (8 * r);
+	}
+	return m;
+}
+#else
 inline void transpose8(float (&r)[8][8])
 {
 	for (int i = 0; i < 8; i++)
@@ -436,9 +581,29 @@ inline void transpose8(float (&r)[8][8])
 			std::swap(r[i][j], r[j][i]);
 }
 
+inline uint64_t nonzeroBits(const int16_t *q)
+{
+	uint64_t m = 0;
+	for (int f = 0; f < 64; f++)
+		m |= static_cast<uint64_t>(q[f] != 0) << f;
+	return m;
+}
+
+struct ZigZag
+{
+	int t[64];
+	void init(const int *order) { std::copy(order, order + 64, t); }
+	inline void gather(const int16_t *q, int16_t *zz) const
+	{
+		for (int k = 0; k < 64; k++)
+			zz[k] = q[t[k]];
+	}
+};
+#endif
+
 /* DCT, quantise and zigzag one 8x8 block of a component plane. mask gets
  * bit k set for every nonzero zigzag coefficient k. */
-inline void dctQuantBlock(const int16_t *src, uint32_t stride, const float *recipT, const int *zigzagT,
+inline void dctQuantBlock(const int16_t *src, uint32_t stride, const float *recipT, const ZigZag &zig,
 						  int16_t *zz, uint64_t &mask)
 {
 	float blk[8][8];
@@ -450,7 +615,7 @@ inline void dctQuantBlock(const int16_t *src, uint32_t stride, const float *reci
 	aanColumns(blk);
 
 	/* round half away from zero, branch-free so it vectorises */
-	int16_t qf[64];
+	alignas(16) int16_t qf[64];
 	const float *flat = &blk[0][0];
 	for (int f = 0; f < 64; f++)
 	{
@@ -458,13 +623,8 @@ inline void dctQuantBlock(const int16_t *src, uint32_t stride, const float *reci
 		const int q = static_cast<int>(v + std::copysign(0.5f, v));
 		qf[f] = static_cast<int16_t>(std::min(std::max(q, -16383), 16383));  /* 12-bit JPEG: AC size <= 14 */
 	}
-	uint64_t m = 0;
-	for (int k = 0; k < 64; k++)
-	{
-		zz[k] = qf[zigzagT[k]];
-		m |= static_cast<uint64_t>(zz[k] != 0) << k;
-	}
-	mask = m;
+	zig.gather(qf, zz);
+	mask = nonzeroBits(zz);
 }
 
 inline void countBlock(const int16_t *zz, uint64_t mask, int &prevDc, uint32_t *dcFreq, uint32_t *acFreq)
@@ -488,7 +648,32 @@ inline void countBlock(const int16_t *zz, uint64_t mask, int &prevDc, uint32_t *
 		acFreq[0x00]++;
 }
 
-inline void emitBlock(BitWriter &bw, const int16_t *zz, uint64_t mask, int &prevDc, const Huff &D, const Huff &A)
+/* AC code and length, magnitude bits folded in, for every run 0..15 and
+ * value -255..255, which is nearly every coefficient: one lookup instead of
+ * abs, clz, the symbol and the magnitude mask. 40 KB, per thread, filled
+ * per tile and component. */
+struct AcLut
+{
+	static constexpr int kV = 256;
+	uint32_t code[16][2 * kV];
+	uint8_t len[16][2 * kV];
+
+	void fill(const Huff &A)
+	{
+		for (int r = 0; r < 16; r++)
+			for (int v = 1 - kV; v < kV; v++)
+			{
+				const int k = nbits(static_cast<uint32_t>(std::abs(v)));
+				const int sym = (r << 4) | k;
+				const uint32_t mag = static_cast<uint32_t>(v + (v >> 31)) & ((1u << k) - 1u);
+				code[r][v + kV] = (static_cast<uint32_t>(A.code[sym]) << k) | mag;
+				len[r][v + kV] = static_cast<uint8_t>(A.size[sym] + k);
+			}
+	}
+};
+
+inline void emitBlock(BitWriter &bw, const int16_t *zz, uint64_t mask, int &prevDc, const Huff &D, const Huff &A,
+					  const AcLut &L)
 {
 	const int diff = zz[0] - prevDc;
 	prevDc = zz[0];
@@ -506,10 +691,15 @@ inline void emitBlock(BitWriter &bw, const int16_t *zz, uint64_t mask, int &prev
 		for (; run > 15; run -= 16)
 			bw.put(A.code[0xF0], A.size[0xF0]);
 		const int v = zz[i];
-		k = nbits(std::abs(v));
-		const int sym = (run << 4) | k;
-		const uint32_t mag = static_cast<uint32_t>(v + (v >> 31)) & ((1u << k) - 1u);
-		bw.put((static_cast<uint32_t>(A.code[sym]) << k) | mag, A.size[sym] + k);
+		if (static_cast<unsigned>(v + AcLut::kV - 1) < 2u * AcLut::kV - 1)
+			bw.put(L.code[run][v + AcLut::kV], L.len[run][v + AcLut::kV]);
+		else
+		{
+			k = nbits(std::abs(v));
+			const int sym = (run << 4) | k;
+			const uint32_t mag = static_cast<uint32_t>(v + (v >> 31)) & ((1u << k) - 1u);
+			bw.put((static_cast<uint32_t>(A.code[sym]) << k) | mag, A.size[sym] + k);
+		}
 		last = i;
 	}
 	if (last != 63)
@@ -571,6 +761,8 @@ void lossyTile(const Source &s, const LogCurve &curve, const uint16_t *Q, const 
 		recipT[f] = recip[(f % 8) * 8 + f / 8];
 	for (int k = 0; k < 64; k++)
 		zigzagT[k] = (kNatural[k] % 8) * 8 + kNatural[k] / 8;
+	ZigZag zig;
+	zig.init(zigzagT);
 
 	auto blockSrc = [&](int c, uint32_t b)
 	{ return plane[c].data() + static_cast<size_t>(b / bw) * 8 * tw + (b % bw) * 8; };
@@ -600,7 +792,7 @@ void lossyTile(const Source &s, const LogCurve &curve, const uint16_t *Q, const 
 			for (uint32_t b = 0; b < nblk; b++)
 			{
 				int16_t *zz = coefC + static_cast<size_t>(b) * 64;
-				dctQuantBlock(blockSrc(c, b), tw, recipT, zigzagT, zz, maskC[b]);
+				dctQuantBlock(blockSrc(c, b), tw, recipT, zig, zz, maskC[b]);
 				countBlock(zz, maskC[b], prevDc, dcFreq[c], acFreq[c]);
 			}
 			buildHuff(dcFreq[c], own.dc[c]);
@@ -638,21 +830,24 @@ void lossyTile(const Source &s, const LogCurve &curve, const uint16_t *Q, const 
 
 		BitWriter bwr(o);
 		int prevDc = 0;
+		thread_local AcLut acLutTls;
+		AcLut &acLut = acLutTls;
+		acLut.fill(t->ac[c]);
 		if (use)
 		{
 			/* one pass: transform a block and code it straight away */
-			int16_t zz[64];
+			alignas(16) int16_t zz[64];
 			uint64_t mask;
 			for (uint32_t b = 0; b < nblk && !o.overflow; b++)
 			{
-				dctQuantBlock(blockSrc(c, b), tw, recipT, zigzagT, zz, mask);
-				emitBlock(bwr, zz, mask, prevDc, t->dc[c], t->ac[c]);
+				dctQuantBlock(blockSrc(c, b), tw, recipT, zig, zz, mask);
+				emitBlock(bwr, zz, mask, prevDc, t->dc[c], t->ac[c], acLut);
 			}
 		}
 		else
 			for (uint32_t b = 0; b < nblk && !o.overflow; b++)
 				emitBlock(bwr, coef[c].data() + static_cast<size_t>(b) * 64, nzMask[c][b], prevDc, t->dc[c],
-						  t->ac[c]);
+						  t->ac[c], acLut);
 		bwr.flush();
 	}
 	o.u8(0xFF); o.u8(0xD9);                                     /* EOI */
