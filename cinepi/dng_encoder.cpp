@@ -885,11 +885,11 @@ void DngEncoder::setup_encoder(const libcamera::StreamConfiguration &cfg,
 
     console->info("RAM pool: up to {} frames  (~{} MB)",
                   max_ram_buffers_, (max_ram_buffers_ * dng_info.buffer_size) >> 20);
-    /* Only uncompressed takes outrun the disk at speed; a compressed take
-     * lost frames at its start to the warm-up's zeroing, so it skips it. */
-    if (!take_compression_)
-        warmPool(std::min<size_t>(max_ram_buffers_ / 2,
-                              std::max<int32_t>(24, (nominal_fps_num_ + nominal_fps_den_ - 1) / nominal_fps_den_)));
+    /* Only uncompressed takes outrun the disk at speed and get a warmed
+     * pool; a compressed take lost frames at its start to the zeroing. */
+    warmPool(take_compression_ ? 0
+                               : std::min<size_t>(max_ram_buffers_ / 2,
+                                                  std::max<int32_t>(24, (nominal_fps_num_ + nominal_fps_den_ - 1) / nominal_fps_den_)));
 
 
     encoder_initialized_ = true;
@@ -1824,21 +1824,49 @@ void DngEncoder::clearPool()
  * and those keep up with the disk anyway, so they don't warm. */
 void DngEncoder::warmPool(size_t target)
 {
-    /* runs on the event loop at take start: never wait for a previous
-     * warm-up still going, just leave it to finish */
+    /* Runs on the event loop at take start, so nothing here may wait. A pool
+     * of another frame size is swapped out under the lock and freed on its
+     * own thread: freeing a few hundred 14 MB buffers took the pool lock
+     * long enough, on whichever encoder found them, to lose the first
+     * frames of a take after a resolution change. */
     const size_t size = dng_info.buffer_size;
-    if (!size || stop_warm_.load() || warm_busy_.exchange(true))
+    if (!size)
         return;
+    std::vector<uint8_t *> stale;
+    {
+        std::lock_guard<std::mutex> lock(buffer_pool_mutex_);
+        if (pooled_buffer_size_ != size)
+        {
+            stale.swap(buffer_pool_);
+            pooled_buffer_size_ = size;
+        }
+    }
+    if (!stale.empty())
+        std::thread([stale = std::move(stale)] {
+            setpriority(PRIO_PROCESS, 0, 10);
+            for (auto *ptr : stale)
+                free(ptr);
+#ifdef __GLIBC__
+            malloc_trim(0);
+#endif
+        }).detach();
+
+    if (!target || stop_warm_.load() || warm_busy_.exchange(true))
+        return;   /* a previous warm-up still going: leave it to finish */
     if (warm_thread_.joinable())
         warm_thread_.join();   /* finished: warm_busy_ was clear */
-    warm_thread_ = std::thread([this, target, size] {
+    const int32_t fps = std::max<int32_t>(1, nominal_fps_num_ / std::max<int32_t>(1, nominal_fps_den_));
+    warm_thread_ = std::thread([this, target, size, fps] {
         configureThreadContext("dng-warm", 0, 1, std::nullopt, 10);
         struct Done { std::atomic<bool> &b; ~Done() { b.store(false); } } done{ warm_busy_ };
+        /* two buffers a frame period: ahead of a take that outruns the disk
+         * by a frame per frame, without hogging memory bandwidth */
+        const auto pace = std::chrono::microseconds(500000 / fps);
         for (size_t made = 0; made < target && !stop_warm_.load(); made++)
         {
             {
                 std::lock_guard<std::mutex> lock(buffer_pool_mutex_);
-                if ((pooled_buffer_size_ && pooled_buffer_size_ != size) || buffer_pool_.size() >= target)
+                if (pooled_buffer_size_ != size || buffer_pool_.size() >= target)
                     return;
             }
             uint8_t *b = nullptr;
@@ -1846,10 +1874,14 @@ void DngEncoder::warmPool(size_t target)
                 return;
             std::memset(b, 0, size);   /* fault the pages in here, not on an encoder */
             releasePooledBuffer(b);    /* into the pool (freed if the size moved on) */
+            std::this_thread::sleep_for(pace);
         }
     });
 }
 
+/* The pool holds buffers of pooled_buffer_size_, which warmPool() moves to
+ * the current frame size at each take start. A buffer of an older size
+ * coming back from the disk queue is freed, never pooled. */
 uint8_t *DngEncoder::acquirePooledBuffer()
 {
     const size_t required_size = dng_info.buffer_size;
@@ -1857,19 +1889,7 @@ uint8_t *DngEncoder::acquirePooledBuffer()
         return nullptr;
 
     std::lock_guard<std::mutex> lock(buffer_pool_mutex_);
-
-    if (pooled_buffer_size_ != 0 && pooled_buffer_size_ != required_size)
-    {
-        for (auto *ptr : buffer_pool_)
-            free(ptr);
-        buffer_pool_.clear();
-        pooled_buffer_size_ = 0;
-    }
-
-    if (pooled_buffer_size_ == 0)
-        pooled_buffer_size_ = required_size;
-
-    if (buffer_pool_.empty())
+    if (pooled_buffer_size_ != required_size || buffer_pool_.empty())
         return nullptr;
 
     uint8_t *buffer = buffer_pool_.back();
@@ -1883,41 +1903,22 @@ void DngEncoder::releasePooledBuffer(uint8_t *buffer)
         return;
 
     const size_t required_size = dng_info.buffer_size;
-    if (required_size == 0)
+    bool keep = false;
     {
+        std::lock_guard<std::mutex> lock(buffer_pool_mutex_);
+#ifdef __GLIBC__
+        const size_t usable = malloc_usable_size(buffer);
+#else
+        const size_t usable = required_size;
+#endif
+        if (required_size && pooled_buffer_size_ == required_size && usable >= required_size)
+        {
+            buffer_pool_.push_back(buffer);
+            keep = true;
+        }
+    }
+    if (!keep)
         free(buffer);
-        return;
-    }
-
-    std::lock_guard<std::mutex> lock(buffer_pool_mutex_);
-
-    bool size_changed = false;
-
-    if (pooled_buffer_size_ != 0 && pooled_buffer_size_ != required_size)
-    {
-        for (auto *ptr : buffer_pool_)
-            free(ptr);
-        buffer_pool_.clear();
-        pooled_buffer_size_ = 0;
-        size_changed = true;
-    }
-
-    if (size_changed)
-    {
-        free(buffer);
-        return;
-    }
-
-    if (pooled_buffer_size_ == 0)
-        pooled_buffer_size_ = required_size;
-
-    if (pooled_buffer_size_ != required_size)
-    {
-        free(buffer);
-        return;
-    }
-
-    buffer_pool_.push_back(buffer);
 }
 
 void DngEncoder::drainPooledBuffers()
