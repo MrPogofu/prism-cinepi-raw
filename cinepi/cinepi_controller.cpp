@@ -317,6 +317,7 @@ void CinePIController::process(CompletedRequestPtr &completed_request)
     data["focus"]      = info.focus;
     data["frameCount"] = frames;
     data["lostFrames"] = static_cast<Json::UInt64>(lost);
+    data["lostTake"]   = app_->GetEncoder()->takeId();
     data["bufferSize"] = app_->GetEncoder()->bufferSize();
     data["timestamp"]  = static_cast<Json::Int64>(epoch_ns);   // ← TOD ns
     redis_->publish(CHANNEL_STATS, data.toStyledString());

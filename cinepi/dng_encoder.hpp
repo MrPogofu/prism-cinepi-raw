@@ -39,6 +39,7 @@ public:
 	void resetFrameCount(){
 		timestamps.clear();
 		lost_frames_.store(0, std::memory_order_relaxed);
+		take_id_.fetch_add(1, std::memory_order_relaxed);
 		originationTimeCode.fill(0);
 		originationDate.fill(0);
 		tc_start_frames_ = -1;
@@ -111,6 +112,9 @@ public:
 	}
 	/* Frames lost so far in this take. */
 	uint64_t lostFrames() const { return lost_frames_.load(std::memory_order_relaxed); }
+	/* Goes up by one at every take start, so a reader can tell which
+	 * take a lostFrames value belongs to. */
+	uint32_t takeId() const { return take_id_.load(std::memory_order_relaxed); }
 
 	void setup_encoder(libcamera::StreamConfiguration const &cfg, libcamera::StreamConfiguration const &lo_cfg, CompletedRequest::ControlList const &metadata);
 	bool initialized(){
@@ -155,6 +159,7 @@ private:
     size_t                max_ram_buffers_{0}; /* hard cap calculated at setup */
     std::atomic<int>      write_errno_{0};
     std::atomic<uint64_t> lost_frames_{0};
+    std::atomic<uint32_t> take_id_{0};
     void reportWriteError(const std::string &filename, int err);
     std::mutex            ram_mtx_;
     std::condition_variable ram_cv_;
