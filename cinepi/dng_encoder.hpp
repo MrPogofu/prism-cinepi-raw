@@ -84,8 +84,11 @@ public:
 		uint64_t fn,
 		uint64_t lost = 0);
 
+	/* RAM the take is holding, in whole frame buffers (what maxRamBuffers()
+	 * counts), for the GUI's RAM gauge */
 	int bufferSize(){
-		return disk_buffer_.size();
+		const size_t frame = dng_info.buffer_size;
+		return frame ? static_cast<int>((ram_bytes_.load() + frame - 1) / frame) : 0;
 	}
 	uint64_t getFrameCount(){
 		return frames_;
@@ -135,9 +138,9 @@ public:
         std::lock_guard<std::mutex> lk(ram_mtx_);
         // The pool is sized when the encoder is configured for a take;
         // until then there is nothing to be full.
-        if (!encoder_initialized_ || max_ram_buffers_ == 0)
+        if (!encoder_initialized_ || max_ram_bytes_ == 0)
             return false;
-        return ram_buffers_ + 2 >= max_ram_buffers_;
+        return ram_bytes_ + 2 * dng_info.buffer_size >= max_ram_bytes_;
     }
 
 	bool mono_ = false;
@@ -163,7 +166,12 @@ private:
 
     /* ──  NEW: in-RAM buffer accounting  ─────────────────────── */
     std::atomic<size_t>   ram_buffers_{0};   /* # TIFF blocks living in RAM   */
-    size_t                max_ram_buffers_{0}; /* hard cap calculated at setup */
+    size_t                max_ram_buffers_{0}; /* max_ram_bytes_ in whole frame buffers */
+    /* The cap is in bytes: a compressed frame only keeps the pages it
+     * used (the rest of its buffer is handed back after encoding), so a
+     * lossless take fits twice the frames an uncompressed one does. */
+    std::atomic<size_t>   ram_bytes_{0};
+    size_t                max_ram_bytes_{0};
     std::atomic<int>      write_errno_{0};
     std::atomic<bool>     direct_io_{true};  /* O_DIRECT frame writes, until the filesystem refuses one */
     std::atomic<uint64_t> lost_frames_{0};
@@ -334,6 +342,7 @@ private:
                 int64_t timestamp_us;
                 uint64_t index;
                 std::string timecode;
+                size_t held;   /* bytes of RAM this frame is charged */
         };
         std::queue<DiskItem> disk_buffer_;
         std::mutex disk_mutex_;

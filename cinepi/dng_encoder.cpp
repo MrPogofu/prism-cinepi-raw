@@ -889,13 +889,13 @@ void DngEncoder::setup_encoder(const libcamera::StreamConfiguration &cfg,
      * after a long take shrank the pool: 660 frames at start, then 260. */
     {
         std::lock_guard<std::mutex> lock(buffer_pool_mutex_);
-        memAvail += (buffer_pool_.size() + ram_buffers_.load()) * pooled_buffer_size_;
+        memAvail += buffer_pool_.size() * pooled_buffer_size_ + ram_bytes_.load();
     }
 
     constexpr double RAM_FRACTION = 0.90;   /* use 90 % of what’s free *now*  */
-    max_ram_buffers_ = std::max<size_t>(1,         /* never zero */
-                        static_cast<size_t>(RAM_FRACTION * memAvail)
-                        / dng_info.buffer_size);
+    max_ram_bytes_ = std::max<size_t>(dng_info.buffer_size,   /* never less than a frame */
+                                      static_cast<size_t>(RAM_FRACTION * memAvail));
+    max_ram_buffers_ = max_ram_bytes_ / dng_info.buffer_size;
 
     console->info("RAM pool: up to {} frames  (~{} MB)",
                   max_ram_buffers_, (max_ram_buffers_ * dng_info.buffer_size) >> 20);
@@ -1596,8 +1596,9 @@ void DngEncoder::encodeThread(int num)
         {
             /* wait until a permit is available */
             std::unique_lock<std::mutex> lk(ram_mtx_);
-            ram_cv_.wait(lk, [this] { return ram_buffers_ < max_ram_buffers_; });
+            ram_cv_.wait(lk, [this] { return ram_bytes_ + dng_info.buffer_size <= max_ram_bytes_; });
             ++ram_buffers_;
+            ram_bytes_ += dng_info.buffer_size;
         }
 
         mem_buf = acquirePooledBuffer();
@@ -1614,6 +1615,7 @@ void DngEncoder::encodeThread(int num)
                     std::lock_guard<std::mutex> lk(ram_mtx_);
                     if (ram_buffers_ > 0)
                         --ram_buffers_;
+                    ram_bytes_ -= dng_info.buffer_size;
                 }
                 ram_cv_.notify_one();
                 continue;
@@ -1658,6 +1660,24 @@ void DngEncoder::encodeThread(int num)
            << std::setw(2) << second << ':'
            << std::setw(2) << frame;
 
+        /* A compressed frame used a fraction of its buffer: hand the rest
+         * back to the kernel and charge the take only what it holds. Past
+         * the frame stays one page for the disk writer's O_DIRECT padding. */
+        size_t held = dng_info.buffer_size;
+        {
+            const size_t page = 4096;
+            const size_t keep = ((tiff_size + BLOCK_SIZE + page - 1) / page) * page;
+            if (keep + ONE_MB <= dng_info.buffer_size)
+            {
+                madvise(mem_buf + keep, dng_info.buffer_size - keep, MADV_DONTNEED);
+                held = keep;
+                std::lock_guard<std::mutex> lk(ram_mtx_);
+                ram_bytes_ -= dng_info.buffer_size - keep;
+            }
+            if (held != dng_info.buffer_size)
+                ram_cv_.notify_all();
+        }
+
         /* queue for disk writer */
         {
             DiskItem item = {
@@ -1667,7 +1687,8 @@ void DngEncoder::encodeThread(int num)
                 encode_item.met,
                 encode_item.timestamp_us,
                 encode_item.index,
-                tc.str()
+                tc.str(),
+                held
             };
 
             std::lock_guard<std::mutex> lock(disk_mutex_);
@@ -1790,6 +1811,7 @@ void DngEncoder::diskThread(int num)
             std::lock_guard<std::mutex> lk(ram_mtx_);
             if (ram_buffers_ > 0)
                 --ram_buffers_;          // <-- give permit back
+            ram_bytes_ -= std::min(ram_bytes_.load(), disk_item.held);
             ram_cv_.notify_all();
         }
 
@@ -1820,6 +1842,7 @@ void DngEncoder::clearPool()
             {
                 std::lock_guard<std::mutex> lk(ram_mtx_);
                 if (ram_buffers_ > 0) --ram_buffers_;
+                ram_bytes_ -= std::min(ram_bytes_.load(), item.held);
             }
             disk_buffer_.pop();
         }
@@ -1891,7 +1914,7 @@ void DngEncoder::warmPool(size_t target)
                     return;
                 need = buffer_pool_.size() < target;
             }
-            if (need && ram_buffers_.load() + target < max_ram_buffers_)
+            if (need && ram_bytes_.load() + target * size < max_ram_bytes_)
             {
                 uint8_t *b = nullptr;
                 if (posix_memalign(reinterpret_cast<void **>(&b), BLOCK_SIZE, size) != 0)
