@@ -95,13 +95,15 @@ struct LogCurve
 
 /* The highest pixel rate (width x height x fps, Mpx/s) a lossy ratio keeps
  * up with; above it a take is recorded lossless (DngEncoder::setup_encoder).
- * Lossy costs more CPU than lossless. Measured on the PR-585R 2026-10-27,
- * full cinemate: 7:1 clean at 4K 44 / scope 60 (369 Mpx/s), lost 2% at
- * 4K 48 (398); 3:1 and 5:1 clean at 4K 40 (332), lost 4-13% at scope 60.
+ * Lossy costs more CPU than lossless, the lower ratios most. Measured on the
+ * PR-585R 2026-10-27 (full cinemate, blocks built straight from the frame),
+ * with Redis lossy_fallback=0 to record lossy above the limit: 7:1 clean at
+ * 4K 50 (415) and scope 72 (442); 5:1 clean at 4K 48 (398) and scope 60;
+ * 3:1 clean at 4K 44 (365), lost 4-9% at scope 60 (369) and 4K 48 (398).
  * cinepi-raw publishes these to Redis ("lossy_max_mpx") for cinemate. */
 inline double lossyMaxMpx(int ratio)
 {
-	return ratio == 7 ? 370.0 : 335.0;
+	return ratio == 7 ? 420.0 : ratio == 5 ? 400.0 : 360.0;
 }
 
 /* K for a frame: ISO 100 -> 30, 200 -> 9.49, 400 -> 3, 800 -> 1 (clamped
