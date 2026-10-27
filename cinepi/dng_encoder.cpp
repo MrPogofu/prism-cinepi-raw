@@ -829,16 +829,11 @@ void DngEncoder::setup_encoder(const libcamera::StreamConfiguration &cfg,
             mode = 0;
         if (mode > 1 && !(write12bit_ || write10bit_))
             mode = 1;
-        /* Lossy costs more CPU than lossless, and above these pixel rates it
-         * can't keep up and loses frames, so the take is recorded lossless
-         * instead. Measured on the PR-585R 2026-10-27, full cinemate: 7:1
-         * clean at 4K 44 / scope 60 (369 Mpx/s), lost 2% at 4K 48 (398);
-         * 3:1 and 5:1 clean at 4K 40 (332), lost 4-13% at scope 60. Keep
-         * in step with cinemate's CinePiController.LOSSY_MAX_MPX, which
-         * shows the fallback on the COMP setting. */
+        /* above cdng::lossyMaxMpx() lossy can't keep up and loses frames,
+         * so the take is recorded lossless instead */
         const double mpxPerSec = static_cast<double>(cfg.size.width) * cfg.size.height *
                                  nominal_fps_num_ / std::max<int32_t>(1, nominal_fps_den_) / 1e6;
-        const double lossyMax = mode == 7 ? 370.0 : 335.0;
+        const double lossyMax = cdng::lossyMaxMpx(mode);
         bool tooFast = false;
         if (mode > 1 && mpxPerSec > lossyMax)
         {

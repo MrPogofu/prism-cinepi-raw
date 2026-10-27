@@ -1,4 +1,5 @@
 #include "cinepi_controller.hpp"
+#include "cdng_codec.hpp"
 #include "preview/preview.hpp"
 
 #include <algorithm>
@@ -107,6 +108,10 @@ void CinePIController::sync(){
         compression_ = CP_DEF_COMPRESS;
         redis_->set(CONTROL_KEY_COMPRESSION, to_string(compression_));
     }
+
+    /* where cinemate's COMP shows a lossy ratio falling back to lossless */
+    redis_->set("lossy_max_mpx", "3:" + to_string(cdng::lossyMaxMpx(3)) + ",5:" +
+                to_string(cdng::lossyMaxMpx(5)) + ",7:" + to_string(cdng::lossyMaxMpx(7)));
 
     console->critical(7);
 
