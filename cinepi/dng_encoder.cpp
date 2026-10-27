@@ -872,16 +872,18 @@ void DngEncoder::setup_encoder(const libcamera::StreamConfiguration &cfg,
     /* ────────────────────────────────────────────────────────── */
     std::ifstream meminfo("/proc/meminfo");
     std::string   line;
-    size_t memAvail = 0;
+    size_t memAvail = 0, memTotal = 0;
     while (std::getline(meminfo, line))
-        if (line.rfind("MemAvailable:", 0) == 0)
-        {
-            std::istringstream iss(line);
-            std::string key, kB;
-            iss >> key >> memAvail >> kB;
-            memAvail *= 1024;          /* kB → bytes */
-            break;
-        }
+    {
+        size_t *dst = line.rfind("MemAvailable:", 0) == 0 ? &memAvail
+                    : line.rfind("MemTotal:", 0) == 0     ? &memTotal : nullptr;
+        if (!dst)
+            continue;
+        std::istringstream iss(line);
+        std::string key, kB;
+        iss >> key >> *dst >> kB;
+        *dst *= 1024;                  /* kB → bytes */
+    }
 
     /* Our own frame buffers, idle in the pool or still queued for the disk,
      * aren't in MemAvailable but are ours to reuse (or are freed when the
@@ -893,8 +895,14 @@ void DngEncoder::setup_encoder(const libcamera::StreamConfiguration &cfg,
     }
 
     constexpr double RAM_FRACTION = 0.90;   /* use 90 % of what’s free *now*  */
-    max_ram_bytes_ = std::max<size_t>(dng_info.buffer_size,   /* never less than a frame */
-                                      static_cast<size_t>(RAM_FRACTION * memAvail));
+    /* Pooled buffers of a compressed take hold only part of their pages, so
+     * adding them at full size can overshoot the machine (13.4 GB on 8):
+     * never plan on more than all RAM bar 1.5 GB for everything else. */
+    constexpr size_t SYSTEM_RESERVE = size_t(1536) << 20;
+    size_t budget = static_cast<size_t>(RAM_FRACTION * memAvail);
+    if (memTotal > SYSTEM_RESERVE)
+        budget = std::min(budget, memTotal - SYSTEM_RESERVE);
+    max_ram_bytes_ = std::max<size_t>(dng_info.buffer_size, budget);   /* never less than a frame */
     max_ram_buffers_ = max_ram_bytes_ / dng_info.buffer_size;
 
     console->info("RAM pool: up to {} frames  (~{} MB)",
