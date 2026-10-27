@@ -254,6 +254,30 @@ inline void predictRow(const uint16_t *cur, const uint16_t *prev, bool first, un
 		d[x] = static_cast<int16_t>(cur[x] - cur[x - 2]);
 }
 
+/* predictRow straight from the frame's rows, the shift down to the sample
+ * depth folded in: no copy of the row first. Only for a tile that lies
+ * wholly inside the frame's width. */
+inline void predictFrameRow(const uint16_t *cur, const uint16_t *prev, bool first, unsigned bits, unsigned shift,
+							uint32_t tw, int16_t *d)
+{
+	const int p0 = first ? 1 << (bits - 1) : prev[0] >> shift;
+	const int p1 = first ? 1 << (bits - 1) : prev[1] >> shift;
+	d[0] = static_cast<int16_t>((cur[0] >> shift) - p0);
+	d[1] = static_cast<int16_t>((cur[1] >> shift) - p1);
+	uint32_t x = 2;
+#if defined(__aarch64__)
+	const int16x8_t sh = vdupq_n_s16(-static_cast<int16_t>(shift));
+	for (; x + 8 <= tw; x += 8)
+	{
+		const uint16x8_t a = vshlq_u16(vld1q_u16(cur + x), sh);
+		const uint16x8_t b = vshlq_u16(vld1q_u16(cur + x - 2), sh);
+		vst1q_s16(d + x, vreinterpretq_s16_u16(vsubq_u16(a, b)));
+	}
+#endif
+	for (; x < tw; x++)
+		d[x] = static_cast<int16_t>((cur[x] >> shift) - (cur[x - 2] >> shift));
+}
+
 inline void emitRow(BitWriter &bw, const int16_t *d, uint32_t tw, const LosslessCodes &t)
 {
 	for (uint32_t x = 0; x < tw; x += 2)
@@ -267,17 +291,86 @@ inline void emitRow(BitWriter &bw, const int16_t *d, uint32_t tw, const Lossless
 		}
 }
 
+/* Entropy-coded data like BitWriter, for codes of up to 56 bits: the bits
+ * sit at the top of a 64-bit word and every whole byte leaves after each
+ * put() in one 8-byte store, so there is no branch on how full the word
+ * is. Only bytes that include a 0xFF (rare) go one at a time, for the
+ * stuffing. The store writes past the bytes it keeps, so it needs 8 bytes
+ * of room; nearer the end it goes byte by byte as well. */
+class WideBitWriter
+{
+public:
+	/* the ByteOut must not be written directly until flush() */
+	explicit WideBitWriter(ByteOut &out) : out_(out) {}
+
+	/* 1 <= n <= 56; bits must already be masked to n bits */
+	inline void put(uint64_t bits, int n)
+	{
+		acc_ |= bits << (64 - nbits_ - n);
+		nbits_ += n;
+		const int bytes = nbits_ >> 3;
+		const uint64_t inv = ~acc_;   /* a 0xFF byte in acc_ is a zero byte here */
+		const uint64_t ff = (inv - 0x0101010101010101ull) & ~inv & 0x8080808080808080ull;
+		const uint64_t leaving = ~(~0ull >> (8 * bytes));
+		if ((ff & leaving) == 0 && p_ + 8 <= out_.end)
+		{
+			const uint64_t be = __builtin_bswap64(acc_);
+			std::memcpy(p_, &be, 8);
+			p_ += bytes;
+			acc_ <<= 8 * bytes;
+			nbits_ -= 8 * bytes;
+		}
+		else
+			while (nbits_ >= 8)
+			{
+				byte(static_cast<uint8_t>(acc_ >> 56));
+				acc_ <<= 8;
+				nbits_ -= 8;
+			}
+	}
+
+	/* pad the last byte with 1 bits, as T.81 requires */
+	void flush()
+	{
+		const int pad = (8 - (nbits_ & 7)) & 7;
+		if (pad)
+			put((1u << pad) - 1u, pad);
+		out_.p = p_;
+	}
+
+private:
+	inline void byte(uint8_t b)
+	{
+		if (p_ + 2 > out_.end) { out_.overflow = true; return; }
+		*p_++ = b;
+		if (b == 0xFF)
+			*p_++ = 0x00;
+	}
+
+	ByteOut &out_;
+	uint8_t *p_ = out_.p;
+	uint64_t acc_ = 0;   /* nbits_ valid bits at the top; nbits_ <= 7 between puts */
+	int nbits_ = 0;
+};
+
 /* Code and length of every difference a sample of 12 bits or fewer can
  * produce, per component: one lookup per sample instead of abs, clz and the
- * magnitude mask. 80 KB, so it lives per thread and is refilled per tile. */
+ * magnitude mask. 80 KB, so it lives per thread, and is refilled only when
+ * a tile's tables differ from the last tile's (carried tables mostly
+ * don't). */
 struct LosslessLut
 {
 	static constexpr int kRange = 4096;   /* differences are -4095..4095 */
 	uint32_t code[2][2 * kRange];
 	uint8_t len[2][2 * kRange];
+	uint32_t forCode[2][17];
+	uint8_t forLen[2][17];
+	bool filled = false;
 
 	void fill(const LosslessCodes &t)
 	{
+		if (filled && !std::memcmp(forCode, t.code, sizeof(forCode)) && !std::memcmp(forLen, t.len, sizeof(forLen)))
+			return;
 		for (int c = 0; c < 2; c++)
 			for (int v = 1 - kRange; v < kRange; v++)
 			{
@@ -287,27 +380,37 @@ struct LosslessLut
 				code[c][v + kRange] = t.code[c][k] | mag;
 				len[c][v + kRange] = t.len[c][k];
 			}
+		std::memcpy(forCode, t.code, sizeof(forCode));
+		std::memcpy(forLen, t.len, sizeof(forLen));
+		filled = true;
 	}
 };
 
-/* emitRow for <= 12-bit samples: a sample pair goes out in one put() when
- * its codes fit in 32 bits, which they nearly always do. */
-inline void emitRowLut(BitWriter &bw, const int16_t *d, uint32_t tw, const LosslessLut &t)
+/* emitRow for <= 12-bit samples: four samples go out in one put() when
+ * their codes fit in 56 bits, which they nearly always do. A sample's code
+ * is at most 28 bits, so a pair always fits. */
+inline void emitRowLut(WideBitWriter &bw, const int16_t *d, uint32_t tw, const LosslessLut &t)
 {
 	const uint32_t *c0 = t.code[0] + LosslessLut::kRange, *c1 = t.code[1] + LosslessLut::kRange;
 	const uint8_t *l0 = t.len[0] + LosslessLut::kRange, *l1 = t.len[1] + LosslessLut::kRange;
-	for (uint32_t x = 0; x < tw; x += 2)
+	uint32_t x = 0;
+	for (; x + 4 <= tw; x += 4)
 	{
-		const int a = d[x], b = d[x + 1];
-		const int la = l0[a], lb = l1[b];
-		if (la + lb <= 32)
-			bw.put((c0[a] << lb) | c1[b], la + lb);
+		const int a = d[x], b = d[x + 1], c = d[x + 2], e = d[x + 3];
+		const int lb = l1[b], le = l1[e];
+		const int lp = l0[a] + lb, lq = l0[c] + le;
+		const uint64_t p = (static_cast<uint64_t>(c0[a]) << lb) | c1[b];
+		const uint64_t q = (static_cast<uint64_t>(c0[c]) << le) | c1[e];
+		if (lp + lq <= 56)
+			bw.put((p << lq) | q, lp + lq);
 		else
 		{
-			bw.put(c0[a], la);
-			bw.put(c1[b], lb);
+			bw.put(p, lp);
+			bw.put(q, lq);
 		}
 	}
+	for (; x < tw; x += 2)
+		bw.put((static_cast<uint64_t>(c0[d[x]]) << l1[d[x + 1]]) | c1[d[x + 1]], l0[d[x]] + l1[d[x + 1]]);
 }
 
 /* use: carried tables (one pass); otherwise the tile's own statistics pick
@@ -329,12 +432,28 @@ void losslessTile(const Source &s, unsigned bits, uint32_t x0, uint32_t y0, uint
 	const unsigned shift = 16 - bits;
 	const uint32_t vw = std::min(tw, s.width - x0);
 	const uint32_t vh = std::min(th, s.height - y0);
-	auto loadShifted = [&](uint32_t y, uint16_t *dst)
+	/* The difference row of tile row y; rows below the frame repeat its
+	 * last row. A tile wholly inside the frame's width predicts from the
+	 * frame itself; one that sticks out past it is copied and padded. */
+	const bool inside = vw == tw;
+	uint16_t *cur = rowA.data(), *prev = rowB.data();
+	auto frameRow = [&](uint32_t y)
 	{
-		loadRow(s, x0, y0 + std::min(y, vh - 1), tw, vw, dst);
-		if (shift)
-			for (uint32_t x = 0; x < tw; x++)
-				dst[x] >>= shift;
+		return reinterpret_cast<const uint16_t *>(s.data + static_cast<size_t>(y0 + std::min(y, vh - 1)) * s.stride) + x0;
+	};
+	auto predict = [&](uint32_t y, int16_t *d)
+	{
+		if (inside)
+			predictFrameRow(frameRow(y), y ? frameRow(y - 1) : nullptr, y == 0, bits, shift, tw, d);
+		else
+		{
+			loadRow(s, x0, y0 + std::min(y, vh - 1), tw, vw, cur);
+			if (shift)
+				for (uint32_t x = 0; x < tw; x++)
+					cur[x] >>= shift;
+			predictRow(cur, prev, y == 0, bits, tw, d);
+			std::swap(cur, prev);
+		}
 	};
 
 	Huff own[2];
@@ -347,18 +466,15 @@ void losslessTile(const Source &s, unsigned bits, uint32_t x0, uint32_t y0, uint
 			for (int k = 0; k <= 16; k++)
 				freq[c][k] = 1;
 
-		uint16_t *cur = rowA.data(), *prev = rowB.data();
 		for (uint32_t y = 0; y < th; y++)
 		{
-			loadShifted(y, cur);
 			int16_t *d = diff.data() + static_cast<size_t>(y) * tw;
-			predictRow(cur, prev, y == 0, bits, tw, d);
+			predict(y, d);
 			for (uint32_t x = 0; x < tw; x += 2)
 			{
 				freq[0][nbits(std::abs(static_cast<int>(d[x])))]++;
 				freq[1][nbits(std::abs(static_cast<int>(d[x + 1])))]++;
 			}
-			std::swap(cur, prev);
 		}
 		buildHuff(freq[0], own[0]);
 		buildHuff(freq[1], own[1]);
@@ -388,38 +504,33 @@ void losslessTile(const Source &s, unsigned bits, uint32_t x0, uint32_t y0, uint
 	o.u8(1); o.u8(0); o.u8(0);                                  /* Ss=1 (predictor), Se, AhAl */
 
 	const LosslessCodes codes(h);
-	thread_local LosslessLut lutTls;
-	LosslessLut &lut = lutTls;
-	const bool useLut = bits <= 12;
-	if (useLut)
-		lut.fill(codes);
-	auto emit = [&](BitWriter &bw, const int16_t *d)
+	/* one pass with carried tables: predict a row and code it straight
+	 * away; otherwise code the differences the first pass kept */
+	std::vector<uint16_t> &rowDiffU = rowDiffTls;
+	rowDiffU.resize(tw);
+	int16_t *rowDiff = reinterpret_cast<int16_t *>(rowDiffU.data());
+	auto rowAt = [&](uint32_t y) -> const int16_t *
 	{
-		if (useLut)
-			emitRowLut(bw, d, tw, lut);
-		else
-			emitRow(bw, d, tw, codes);
+		if (!use)
+			return diff.data() + static_cast<size_t>(y) * tw;
+		predict(y, rowDiff);
+		return rowDiff;
 	};
+	if (bits <= 12)
+	{
+		thread_local LosslessLut lutTls;
+		LosslessLut &lut = lutTls;
+		lut.fill(codes);
+		WideBitWriter bw(o);
+		for (uint32_t y = 0; y < th && !o.overflow; y++)
+			emitRowLut(bw, rowAt(y), tw, lut);
+		bw.flush();
+	}
+	else
 	{
 		BitWriter bw(o);
-		if (use)
-		{
-			/* one pass: predict a row and code it straight away */
-			std::vector<uint16_t> &rowDiffU = rowDiffTls;
-			rowDiffU.resize(tw);
-			int16_t *rowDiff = reinterpret_cast<int16_t *>(rowDiffU.data());
-			uint16_t *cur = rowA.data(), *prev = rowB.data();
-			for (uint32_t y = 0; y < th && !o.overflow; y++)
-			{
-				loadShifted(y, cur);
-				predictRow(cur, prev, y == 0, bits, tw, rowDiff);
-				emit(bw, rowDiff);
-				std::swap(cur, prev);
-			}
-		}
-		else
-			for (uint32_t y = 0; y < th && !o.overflow; y++)
-				emit(bw, diff.data() + static_cast<size_t>(y) * tw);
+		for (uint32_t y = 0; y < th && !o.overflow; y++)
+			emitRow(bw, rowAt(y), tw, codes);
 		bw.flush();
 	}
 	o.u8(0xFF); o.u8(0xD9);                                     /* EOI */
@@ -853,10 +964,15 @@ void lossyTile(const Source &s, const LogCurve &curve, const uint16_t *Q, const 
 	o.u8(0xFF); o.u8(0xD9);                                     /* EOI */
 }
 
-uint32_t largestLegalTile(uint32_t n, uint32_t preferred)
+/* The fewest tiles of at most preferred samples that cover n, as even as
+ * 16-alignment allows: 3840 -> 4 x 960, 2160 -> 3 x 720, 1600 -> 3 x 544.
+ * Padding rows past the frame cost as much to code as real ones, and
+ * 1600 in 720-row tiles used to code 2160 rows. */
+uint32_t evenTile(uint32_t n, uint32_t preferred)
 {
 	const uint32_t cap = preferred - preferred % 16;
-	return n <= cap ? (n + 15) & ~15u : cap;
+	const uint32_t count = (n + cap - 1) / cap;
+	return ((n + count - 1) / count + 15) & ~15u;
 }
 
 template <typename Fn>
@@ -886,8 +1002,8 @@ bool forEachTile(const Source &src, uint8_t *out, uint8_t *out_end, Tiles &tiles
 TileGrid tileGrid(uint32_t width, uint32_t height)
 {
 	TileGrid g;
-	g.tw = largestLegalTile(width, 960);
-	g.th = largestLegalTile(height, 720);
+	g.tw = evenTile(width, 960);
+	g.th = evenTile(height, 720);
 	g.across = (width + g.tw - 1) / g.tw;
 	g.down = (height + g.th - 1) / g.th;
 	return g;

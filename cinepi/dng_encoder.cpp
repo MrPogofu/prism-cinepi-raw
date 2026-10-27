@@ -23,6 +23,9 @@
 #include <utility>
 #include <sched.h>
 #include <sys/resource.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
  
  #include "dng_encoder.hpp"        
  #include "utils.hpp"               
@@ -247,6 +250,88 @@ static inline void pack_row_10bit(const uint16_t *src,
         dst[3] = (p2 << 2) | (p3 >> 8);     /* p2[5:0] + p3[9:8]             */
         dst[4] =  p3;                       /* p3[7:0]                       */
         dst += 5;
+    }
+}
+
+/* ────────────────────────────────────────────────────────────── */
+/*  Helpers: a row of 16-bit containers (the sample in the top     */
+/*  bits, as the PiSP front end delivers it) straight to packed    */
+/*  12- or 10-bit, MSB first. Same bytes as shifting the row down  */
+/*  and running pack_row_12bit / pack_row_10bit, at a fraction of  */
+/*  the time: the uncompressed 90 fps scope modes spent ~1.6 cores */
+/*  in the scalar loops.                                           */
+/* ────────────────────────────────────────────────────────────── */
+static inline void pack_row_16to12(const uint16_t *src, uint8_t *dst, uint32_t width)
+{
+    uint32_t x = 0;
+#if defined(__aarch64__)
+    /* per pair a, b: a >> 8, (a & 0xF0) | b >> 12, b >> 4 */
+    for (; x + 16 <= width; x += 16, dst += 24)
+    {
+        const uint16x8x2_t p = vld2q_u16(src + x);
+        uint8x8x3_t o;
+        o.val[0] = vshrn_n_u16(p.val[0], 8);
+        o.val[1] = vorr_u8(vmovn_u16(vandq_u16(p.val[0], vdupq_n_u16(0xF0))), vmovn_u16(vshrq_n_u16(p.val[1], 12)));
+        o.val[2] = vshrn_n_u16(p.val[1], 4);
+        vst3_u8(dst, o);
+    }
+#endif
+    for (; x < width; x += 2, dst += 3)
+    {
+        const uint16_t p0 = src[x] >> 4, p1 = src[x + 1] >> 4;
+        dst[0] =  p0 >> 4;
+        dst[1] = (p0 << 4) | (p1 >> 8);
+        dst[2] =  p1;
+    }
+}
+
+#if defined(__aarch64__)
+/* where packed byte j of 8 groups comes from, when byte k of every group is
+ * one 8-lane vector: lane j / 5 of vector j % 5 */
+struct Pack10Order
+{
+    uint8_t v[48];
+    constexpr Pack10Order() : v{}
+    {
+        for (int j = 0; j < 40; j++)
+            v[j] = static_cast<uint8_t>((j % 5) * 8 + j / 5);
+    }
+};
+static constexpr Pack10Order kPack10Order{};
+#endif
+
+/* width must be a multiple of 4 */
+static inline void pack_row_16to10(const uint16_t *src, uint8_t *dst, uint32_t width)
+{
+    uint32_t x = 0;
+#if defined(__aarch64__)
+    /* each 4-px group's five bytes, a lane per group, then interleaved */
+    for (; x + 32 <= width; x += 32, dst += 40)
+    {
+        const uint16x8x4_t p = vld4q_u16(src + x);
+        const uint8x8_t b0 = vshrn_n_u16(p.val[0], 8);
+        const uint8x8_t b1 = vorr_u8(vmovn_u16(vandq_u16(p.val[0], vdupq_n_u16(0xC0))),
+                                     vmovn_u16(vshrq_n_u16(p.val[1], 10)));
+        const uint8x8_t b2 = vorr_u8(vmovn_u16(vandq_u16(vshrq_n_u16(p.val[1], 2), vdupq_n_u16(0xF0))),
+                                     vmovn_u16(vshrq_n_u16(p.val[2], 12)));
+        const uint8x8_t b3 = vorr_u8(vmovn_u16(vandq_u16(vshrq_n_u16(p.val[2], 4), vdupq_n_u16(0xFC))),
+                                     vmovn_u16(vshrq_n_u16(p.val[3], 14)));
+        const uint8x8_t b4 = vshrn_n_u16(p.val[3], 6);
+        const uint8x16x3_t t = { { vcombine_u8(b0, b1), vcombine_u8(b2, b3), vcombine_u8(b4, b4) } };
+        vst1q_u8(dst, vqtbl3q_u8(t, vld1q_u8(kPack10Order.v)));
+        vst1q_u8(dst + 16, vqtbl3q_u8(t, vld1q_u8(kPack10Order.v + 16)));
+        vst1_u8(dst + 32, vqtbl3_u8(t, vld1_u8(kPack10Order.v + 32)));
+    }
+#endif
+    for (; x < width; x += 4, dst += 5)
+    {
+        const uint16_t p0 = src[x] >> 6, p1 = src[x + 1] >> 6;
+        const uint16_t p2 = src[x + 2] >> 6, p3 = src[x + 3] >> 6;
+        dst[0] =  p0 >> 2;
+        dst[1] = (p0 << 6) | (p1 >> 4);
+        dst[2] = (p1 << 4) | (p2 >> 6);
+        dst[3] = (p2 << 2) | (p3 >> 8);
+        dst[4] =  p3;
     }
 }
 
@@ -781,6 +866,15 @@ void DngEncoder::setup_encoder(const libcamera::StreamConfiguration &cfg,
             break;
         }
 
+    /* Our own frame buffers, idle in the pool or still queued for the disk,
+     * aren't in MemAvailable but are ours to reuse (or are freed when the
+     * frame size changes), so they count. Without this every reconfigure
+     * after a long take shrank the pool: 660 frames at start, then 260. */
+    {
+        std::lock_guard<std::mutex> lock(buffer_pool_mutex_);
+        memAvail += (buffer_pool_.size() + ram_buffers_.load()) * pooled_buffer_size_;
+    }
+
     constexpr double RAM_FRACTION = 0.90;   /* use 90 % of what’s free *now*  */
     max_ram_buffers_ = std::max<size_t>(1,         /* never zero */
                         static_cast<size_t>(RAM_FRACTION * memAvail)
@@ -1025,39 +1119,22 @@ size_t DngEncoder::dng_save([[maybe_unused]] int                /*thread_num*/,
     {
         /* already written above */
     }
-    else if (write10bit_)     /* source 16-bit left-aligned, emit packed 10-bit */
+    else if (write10bit_ || write12bit_)   /* source 16-bit left-aligned: pack it straight into the frame */
     {
-        const uint32_t rowPacked = (info.width * 10 + 7) / 8;
-        std::vector<uint8_t>  rowBuf(rowPacked);
-        std::vector<uint16_t> lineBuf(info.width);
-
+        const uint32_t rowPacked = (info.width * (write10bit_ ? 10 : 12) + 7) / 8;
+        if (buf.offset + static_cast<size_t>(rowPacked) * info.height > buf.totalSize)
+            throw std::runtime_error("MemoryBuffer overflow");
         for (uint32_t y = 0; y < info.height; ++y) {
             const uint16_t *src = reinterpret_cast<const uint16_t *>(
                                     raw + y * info.stride);
-            for (uint32_t x = 0; x < info.width; ++x)
-                lineBuf[x] = src[x] >> 6;      /* 16-bit container -> 10-bit */
-            pack_row_10bit(lineBuf.data(), rowBuf.data(), info.width);
-            write_pod(buf, rowBuf.data(), rowPacked);
+            uint8_t *dst = buf.buffer + buf.offset;
+            if (write10bit_)
+                pack_row_16to10(src, dst, info.width);
+            else
+                pack_row_16to12(src, dst, info.width);
+            buf.offset += rowPacked;
         }
-    }
-    else if (write12bit_)     /* source 16-bit, we emit packed 12-bit */
-    {
-        const uint32_t rowPacked = (info.width * 12 + 7) / 8;
-        std::vector<uint8_t> rowBuf(rowPacked);
-
-        for (uint32_t y = 0; y < info.height; ++y) {
-            const uint16_t *src = reinterpret_cast<const uint16_t *>(
-                                    raw + y * info.stride);
-            /* trim 4 LSB then pack */
-            for (uint32_t x = 0; x < info.width; x += 2) {
-                uint16_t p0 = src[x]     >> 4;
-                uint16_t p1 = src[x + 1] >> 4;
-                rowBuf[3*x/2 + 0] =  p0 >> 4;
-                rowBuf[3*x/2 + 1] = (p0 << 4) | (p1 >> 8);
-                rowBuf[3*x/2 + 2] =  p1;
-            }
-            write_pod(buf, rowBuf.data(), rowPacked);
-        }
+        buf.usedSize = std::max(buf.usedSize, buf.offset);
     }
     else if (dng_info.bits == 12)
     {
@@ -1625,23 +1702,37 @@ void DngEncoder::diskThread(int num)
 
         auto start_time = std::chrono::high_resolution_clock::now();
 
-        // Use standard buffered IO instead of O_DIRECT
-        int fd = open(filename.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        // O_DIRECT: the frame goes from its RAM buffer to the drive by DMA.
+        // Buffered writes copied every frame into the page cache and had a
+        // kworker write it back, ~30% of a core at 90 fps lossless, and
+        // that cache was RAM the frame pool could have held instead (the
+        // pool is sized from what's free). The buffers are 4 KB aligned;
+        // the write is rounded up to whole 4 KB blocks with zeros, which
+        // DNG readers never look at (everything is found by offset). A
+        // filesystem that refuses O_DIRECT gets the buffered write.
+        uint8_t *frame = static_cast<uint8_t *>(disk_item.mem_buf);
+        size_t length = disk_item.size;
+        int fd = -1;
+        if (direct_io_.load(std::memory_order_relaxed)) {
+            fd = open(filename.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_DIRECT, 0644);
+            if (fd == -1 && errno == EINVAL) {
+                direct_io_.store(false, std::memory_order_relaxed);
+                console->warn("No O_DIRECT on {}: buffered writes", options_->mediaDest);
+            } else if (fd != -1) {
+                const size_t padded = (length + BLOCK_SIZE - 1) & ~static_cast<size_t>(BLOCK_SIZE - 1);
+                std::memset(frame + length, 0, padded - length);
+                length = padded;
+            }
+        }
+        if (fd == -1 && !direct_io_.load(std::memory_order_relaxed))
+            fd = open(filename.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
         int err = 0;
 
         if (fd != -1) {
-            // Plain buffered writes on purpose. Forcing writeback per frame
-            // (sync_file_range) was measured on the PM9B1: same sustained
-            // rate (464 vs 460 MB/s), but it gives up the ~1.5 GB of dirty
-            // page cache that otherwise buffers a take on top of the RAM
-            // pool, so long takes started backing up sooner.
-            posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
-            posix_fadvise(fd, 0, 0, POSIX_FADV_NOREUSE);
-
             // write() may legally return short; loop until the whole
             // frame is out or the kernel reports why it can't be.
-            const uint8_t *p = static_cast<const uint8_t *>(disk_item.mem_buf);
-            size_t left = disk_item.size;
+            const uint8_t *p = frame;
+            size_t left = length;
             while (left > 0) {
                 ssize_t n = write(fd, p, left);
                 if (n < 0) {

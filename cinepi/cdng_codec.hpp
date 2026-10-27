@@ -31,8 +31,9 @@
 namespace cdng
 {
 
-/* Tile grid. 960x720 at 4K (an exact 4x3 fit); smaller frames get one
- * 16-aligned tile per axis. Edge tiles past the frame are padded by
+/* Tile grid: the fewest tiles of at most 960x720 that cover the frame,
+ * sized evenly on 16-sample steps (4K: an exact 4x3 of 960x720; 3840x1600:
+ * 4x3 of 960x544). Edge tiles past the frame are padded by
  * repeating the last valid column and row; ImageWidth/Length keep the true
  * size so readers discard the padding. */
 struct TileGrid

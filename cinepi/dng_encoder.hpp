@@ -165,6 +165,7 @@ private:
     std::atomic<size_t>   ram_buffers_{0};   /* # TIFF blocks living in RAM   */
     size_t                max_ram_buffers_{0}; /* hard cap calculated at setup */
     std::atomic<int>      write_errno_{0};
+    std::atomic<bool>     direct_io_{true};  /* O_DIRECT frame writes, until the filesystem refuses one */
     std::atomic<uint64_t> lost_frames_{0};
     double timeline_ = 0.0;   // this frame's place in the take, in frame periods (event loop only)
     std::atomic<uint32_t> take_id_{0};
