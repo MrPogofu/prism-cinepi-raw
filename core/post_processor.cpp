@@ -72,6 +72,10 @@ void PostProcessor::Start()
 {
 	quit_ = false;
 	output_thread_ = std::thread(&PostProcessor::outputThread, this);
+	workers_quit_ = false;
+	if (!stages_.empty())
+		for (int i = 0; i < kWorkers; i++)
+			workers_.emplace_back(&PostProcessor::workerThread, this);
 
 	for (auto &stage : stages_)
 	{
@@ -91,24 +95,48 @@ void PostProcessor::Process(CompletedRequestPtr &request)
 	requests_.push(std::move(request)); // caller has given us ownership of this reference
 
 	std::promise<bool> promise;
-	auto process_fn = [this](CompletedRequestPtr &request, std::promise<bool> promise) {
+
+	// Queue the futures to ensure we have correct ordering in the output thread. The promise/future return value
+	// tells us when all the streams for this request have been processed and output_ready_callback_ can be called.
+	// (A reference to a std::queue element stays valid until that element is popped.)
+	futures_.push(promise.get_future());
+	{
+		std::lock_guard<std::mutex> jl(jobs_mutex_);
+		jobs_.push(Job { &requests_.back(), std::move(promise) });
+	}
+	jobs_cv_.notify_one();
+}
+
+void PostProcessor::workerThread()
+{
+	while (true)
+	{
+		Job job;
+		{
+			std::unique_lock<std::mutex> jl(jobs_mutex_);
+			jobs_cv_.wait(jl, [this] { return workers_quit_ || !jobs_.empty(); });
+			if (jobs_.empty())
+				return;
+			job = std::move(jobs_.front());
+			jobs_.pop();
+		}
+
 		bool drop_request = false;
 		for (auto &stage : stages_)
 		{
-			if (stage->Process(request))
+			if (stage->Process(*job.request))
 			{
 				drop_request = true;
 				break;
 			}
 		}
-		promise.set_value(drop_request);
+		job.promise.set_value(drop_request);
+		{
+			// under the lock, so the output thread can't miss the wake-up
+			std::lock_guard<std::mutex> l(mutex_);
+		}
 		cv_.notify_one();
-	};
-
-	// Queue the futures to ensure we have correct ordering in the output thread. The promise/future return value
-	// tells us when all the streams for this request have been processed and output_ready_callback_ can be called.
-	futures_.push(promise.get_future());
-	std::thread { process_fn, std::ref(requests_.back()), std::move(promise) }.detach();
+	}
 }
 
 void PostProcessor::outputThread()
@@ -155,6 +183,15 @@ void PostProcessor::Stop()
 	}
 
 	output_thread_.join();
+
+	{
+		std::lock_guard<std::mutex> jl(jobs_mutex_);
+		workers_quit_ = true;
+	}
+	jobs_cv_.notify_all();
+	for (auto &t : workers_)
+		t.join();
+	workers_.clear();
 }
 
 void PostProcessor::Teardown()

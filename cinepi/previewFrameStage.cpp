@@ -40,6 +40,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #include <libcamera/formats.h>
 #include <libcamera/stream.h>
 
@@ -305,6 +309,16 @@ void previewFrameStage::blendOverlay(uint8_t *frame)
 
 		for (uint32_t x = 0; x < w; x++)
 		{
+#if defined(__aarch64__)
+			// Most of the overlay is transparent: skip 16 pixels at a time
+			// while their alpha bytes are all zero.
+			if (!(x & 15))
+				while (x + 16 <= w &&
+					   vmaxvq_u8(vld4q_u8(reinterpret_cast<const uint8_t *>(row + x)).val[3]) == 0)
+					x += 16;
+			if (x >= w)
+				break;
+#endif
 			uint32_t px = row[x]; // little endian: A<<24 | B<<16 | G<<8 | R
 			uint32_t a = px >> 24;
 			if (!a)

@@ -66,4 +66,21 @@ private:
 	PostProcessorCallback callback_;
 	std::mutex mutex_;
 	std::condition_variable cv_;
+
+	/* Persistent workers that run the stages. Upstream started a thread per
+	 * frame, a clone and a fresh stack up to 90 times a second; two workers
+	 * keep the same overlap between frames. The futures queue still puts
+	 * the output in frame order. */
+	static constexpr int kWorkers = 2;
+	void workerThread();
+	struct Job
+	{
+		CompletedRequestPtr *request;
+		std::promise<bool> promise;
+	};
+	std::vector<std::thread> workers_;
+	std::queue<Job> jobs_;
+	std::mutex jobs_mutex_;
+	std::condition_variable jobs_cv_;
+	bool workers_quit_ = false;
 };
