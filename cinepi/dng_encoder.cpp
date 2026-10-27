@@ -473,6 +473,7 @@ DngEncoder::DngEncoder(RawOptions const *options)
     disk_threads_.reserve(disk_worker_count_);
     for (size_t i = 0; i < disk_worker_count_; ++i)
         disk_threads_.emplace_back(&DngEncoder::diskThread, this, static_cast<int>(i));
+    sync_thread_ = std::thread(&DngEncoder::syncThread, this);
 
     console->info("DngEncoder started with {} encode worker(s) and {} disk worker(s)",
                   encode_worker_count_,
@@ -517,6 +518,14 @@ void DngEncoder::stopThreads()
         if (thread.joinable())
             thread.join();
     }
+
+    {
+        std::lock_guard<std::mutex> lk(sync_mtx_);
+        stop_sync_ = true;
+    }
+    sync_cv_.notify_all();
+    if (sync_thread_.joinable())
+        sync_thread_.join();
 
     encode_threads_.clear();
     disk_threads_.clear();
@@ -1836,7 +1845,10 @@ void DngEncoder::diskThread(int num)
         if (err)
             reportWriteError(filename, err);
         else
+        {
+            written_.fetch_add(1, std::memory_order_relaxed);
             console->info("DNG written: {}", filename);
+        }
         console->debug("Timecode: {}", disk_item.timecode);
 
         // Clean up
@@ -1855,6 +1867,37 @@ void DngEncoder::diskThread(int num)
         auto end_time = std::chrono::high_resolution_clock::now();
         auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time).count();
         console->debug("Thread[{}] {} Time taken for the disk io: {} milliseconds", num, disk_item.index, duration);
+    }
+}
+
+/* The RAW drive is ext4 mounted with commit=60, so a take's folder, file
+ * names and sizes could sit uncommitted for up to a minute even though the
+ * frames themselves were on the drive (O_DIRECT). A power cut in that window
+ * lost the whole take: no folder at all after the reboot (2026-10-27). While
+ * frames are being written, this commits the filesystem once a second, so a
+ * cut loses about the last second and whatever was still queued in RAM. The
+ * same commit carries the take's audio and IMU files. */
+void DngEncoder::syncThread()
+{
+    configureThreadContext("dng-sync", 0, 1, std::nullopt, 0);
+    uint64_t synced = written_.load();
+    std::unique_lock<std::mutex> lk(sync_mtx_);
+    while (!stop_sync_)
+    {
+        sync_cv_.wait_for(lk, std::chrono::seconds(1), [this] { return stop_sync_; });
+        const uint64_t now = written_.load(std::memory_order_relaxed);
+        if (now == synced)
+            continue;
+        lk.unlock();
+        const int fd = open(options_->mediaDest.c_str(), O_RDONLY | O_DIRECTORY);
+        if (fd >= 0)
+        {
+            if (syncfs(fd) != 0)
+                console->warn("syncfs on {} failed: {}", options_->mediaDest, strerror(errno));
+            close(fd);
+        }
+        synced = now;
+        lk.lock();
     }
 }
 

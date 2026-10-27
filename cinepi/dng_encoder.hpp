@@ -229,6 +229,11 @@ private:
     std::atomic<bool>       warm_busy_{false};
     void     warmPool(size_t target);
     void     trimPool();
+    std::thread             sync_thread_;
+    std::mutex              sync_mtx_;
+    std::condition_variable sync_cv_;
+    bool                    stop_sync_{false};
+    std::atomic<uint64_t>   written_{0};   /* frames on disk, for syncThread */
     std::atomic<bool>       take_active_{false};
 
     uint8_t *acquirePooledBuffer();
@@ -239,6 +244,7 @@ private:
 
         void encodeThread(int num);
         void diskThread(int num);
+        void syncThread();
         void stopThreads();
         void configureThreadContext(const std::string &name,
                                      size_t index,
