@@ -1230,6 +1230,10 @@ size_t DngEncoder::dng_save([[maybe_unused]] int                /*thread_num*/,
         desc << " | Lux " << std::fixed << std::setprecision(1) << *lux;
     if (sensor_temp)
         desc << " | Sensor " << std::fixed << std::setprecision(1) << *sensor_temp << "C";
+    /* how this frame was stored; cinemate's PLAY browser reads it back */
+    if (tiled)
+        desc << " | " << (lossy ? "Lossy " + std::to_string(take_compression_) + ":1"
+                                : std::string("Lossless"));
 
     /* ──  6.  Build main IFD-0  ──────────────────────────────── */
     IFDBuilder ifd(info.width, info.height);
