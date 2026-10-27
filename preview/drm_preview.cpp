@@ -11,13 +11,21 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstring>
+#include <fstream>
+#include <mutex>
 #include <optional>
+#include <thread>
 
 #include "core/options.hpp"
 #include "hdmi_utils.hpp"
 #include "preview.hpp"
 
 #include <poll.h>
+#include <pthread.h>
 #include <libudev.h>
 
 class DrmPreview : public Preview
@@ -35,9 +43,6 @@ public:
     // Reset the preview window, clearing the current buffers and being ready
     // to show new ones.
     void Reset() override;
-
-	    std::thread hotplug_thread_;
-    std::atomic<bool> stop_thread_{false};
 
     // Return the maximum image size allowed.
     void MaxImageSize(unsigned int &w, unsigned int &h) const override
@@ -79,6 +84,41 @@ private:
 
 	std::optional<uint32_t> forced_connector_;
 
+	/* Fitting the screen to whatever monitor is plugged in.
+	 *
+	 * The GUI is drawn by cinemate into fb0, which the kernel sizes once,
+	 * for the first monitor it sees, and never resizes. When a different
+	 * monitor turns up the kernel can only offer it modes that fit inside
+	 * fb0 (or none at all), so a bigger monitor gets a cropped picture or
+	 * a black screen. As DRM master we set the monitor's own mode instead
+	 * and have the HVS scale the fb0 plane (and the preview with it) to
+	 * fill the screen, keeping its aspect ratio. */
+	void setupDisplayFit();
+	void findPrimaryPlane();
+	bool findGuiFb();
+	bool probeMode(drmModeModeInfo &mode);
+	void applyMode(drmModeModeInfo const &mode);
+	void updateLayout();
+	void hotplugThread();
+	uint32_t propId(uint32_t obj, uint32_t type, char const *name);
+
+	bool fit_enabled_ = false;
+	bool first_fit_ = true;
+	uint32_t primaryPlaneId_ = 0;
+	uint32_t guiFbId_ = 0;
+	unsigned int gui_width_ = 0, gui_height_ = 0;
+	// The preview rectangle cinemate asked for, in fb0 (GUI) pixels.
+	unsigned int req_x_ = 0, req_y_ = 0, req_width_ = 0, req_height_ = 0;
+	// fb0 -> screen: screen = offset + gui * scale
+	double scale_ = 1.0;
+	unsigned int off_x_ = 0, off_y_ = 0;
+
+	std::thread hotplug_thread_;
+	std::atomic<bool> stop_thread_{false};
+	std::mutex pending_mutex_;
+	std::optional<drmModeModeInfo> pending_mode_;
+	std::atomic<bool> pending_{false};
+
 	/* Re-create CRTC/plane mapping for the connector in `conId_`.
 	Returns true on success, false if the connector is unusable
 	(disconnected, no CRTC available, …).                        */
@@ -100,6 +140,34 @@ private:
 };
 
 #define ERRSTR strerror(errno)
+
+/* A CRTC that can drive `con`, for a connected monitor the kernel left
+ * switched off (fbdev found no mode of it that fits inside fb0). */
+static uint32_t idle_crtc_for_connector(int fd, drmModeRes *res, drmModeConnector *con)
+{
+	if (con->connection != DRM_MODE_CONNECTED || !con->count_modes)
+		return 0;
+	for (int e = 0; e < con->count_encoders; ++e)
+	{
+		drmModeEncoder *enc = drmModeGetEncoder(fd, con->encoders[e]);
+		if (!enc)
+			continue;
+		uint32_t possible = enc->possible_crtcs;
+		drmModeFreeEncoder(enc);
+		for (int c = 0; c < res->count_crtcs; ++c)
+		{
+			if (!(possible & (1u << c)))
+				continue;
+			drmModeCrtc *crtc = drmModeGetCrtc(fd, res->crtcs[c]);
+			bool busy = crtc && crtc->mode_valid;
+			if (crtc)
+				drmModeFreeCrtc(crtc);
+			if (!busy)
+				return res->crtcs[c];
+		}
+	}
+	return 0;
+}
 
 void DrmPreview::findCrtc()
 {
@@ -155,6 +223,8 @@ void DrmPreview::findCrtc()
                 if (enc)
                     drmModeFreeEncoder(enc);
             }
+            if (!crtcId_)
+                crtcId_ = idle_crtc_for_connector(drmfd_, res, con);
             drmModeFreeConnector(con);
             break;                             // handled the forced connector
         }
@@ -207,6 +277,22 @@ void DrmPreview::findCrtc()
 				{
 					drmModeFreeCrtc(crtc);
 				}
+			}
+			drmModeFreeConnector(con);
+		}
+
+		// Nothing lit: take a connected monitor the kernel left dark, and
+		// let setupDisplayFit() give it a mode.
+		for (i = 0; !conId_ && i < res->count_connectors; i++)
+		{
+			drmModeConnector *con = drmModeGetConnector(drmfd_, res->connectors[i]);
+			if (!con)
+				continue;
+			if (uint32_t crtc_id = idle_crtc_for_connector(drmfd_, res, con))
+			{
+				conId_ = con->connector_id;
+				crtcId_ = crtc_id;
+				LOG(1, "DrmPreview: connector " << conId_ << " is connected but dark, using crtc " << crtc_id);
 			}
 			drmModeFreeConnector(con);
 		}
@@ -369,11 +455,341 @@ DrmPreview::DrmPreview(Options const *options,
 		width_ = screen_width_;
 		height_ = screen_height_;
 	}
+
+	setupDisplayFit();
 }
 
 DrmPreview::~DrmPreview()
 {
+	stop_thread_ = true;
+	if (hotplug_thread_.joinable())
+		hotplug_thread_.join();
 	close(drmfd_);
+}
+
+uint32_t DrmPreview::propId(uint32_t obj, uint32_t type, char const *name)
+{
+	uint32_t id = 0;
+	drmModeObjectPropertiesPtr props = drmModeObjectGetProperties(drmfd_, obj, type);
+	if (!props)
+		return 0;
+	for (unsigned int i = 0; i < props->count_props && !id; i++)
+	{
+		drmModePropertyPtr prop = drmModeGetProperty(drmfd_, props->props[i]);
+		if (prop && !strcmp(prop->name, name))
+			id = prop->prop_id;
+		if (prop)
+			drmModeFreeProperty(prop);
+	}
+	drmModeFreeObjectProperties(props);
+	return id;
+}
+
+void DrmPreview::findPrimaryPlane()
+{
+	drmModePlaneResPtr planes = drmModeGetPlaneResources(drmfd_);
+	if (!planes)
+		return;
+	for (unsigned int i = 0; i < planes->count_planes && !primaryPlaneId_; i++)
+	{
+		drmModePlanePtr plane = drmModeGetPlane(drmfd_, planes->planes[i]);
+		if (!plane)
+			continue;
+		if (plane->possible_crtcs & (1u << crtcIdx_))
+		{
+			drmModeObjectPropertiesPtr props =
+				drmModeObjectGetProperties(drmfd_, plane->plane_id, DRM_MODE_OBJECT_PLANE);
+			for (unsigned int j = 0; props && j < props->count_props; j++)
+			{
+				drmModePropertyPtr prop = drmModeGetProperty(drmfd_, props->props[j]);
+				if (prop && !strcmp(prop->name, "type") && props->prop_values[j] == DRM_PLANE_TYPE_PRIMARY)
+					primaryPlaneId_ = plane->plane_id;
+				if (prop)
+					drmModeFreeProperty(prop);
+			}
+			if (props)
+				drmModeFreeObjectProperties(props);
+		}
+		drmModeFreePlane(plane);
+	}
+	drmModeFreePlaneResources(planes);
+}
+
+/* Find the framebuffer the kernel made for fb0, which is what cinemate
+ * draws the GUI into. Normally it is already on our primary plane; if the
+ * kernel left the screen dark it is on no plane, so look it up by size. */
+bool DrmPreview::findGuiFb()
+{
+	std::ifstream f("/sys/class/graphics/fb0/virtual_size");
+	unsigned int w = 0, h = 0;
+	char comma;
+	if (!(f >> w >> comma >> h) || !w || !h)
+		return false;
+
+	auto matches = [&](uint32_t id) {
+		drmModeFBPtr fb = drmModeGetFB(drmfd_, id);
+		if (!fb)
+			return false;
+		bool ok = fb->width == w && fb->height == h;
+		// As master we are handed a GEM handle we don't want; drop it.
+		if (fb->handle)
+		{
+			drm_gem_close gem_close = {};
+			gem_close.handle = fb->handle;
+			drmIoctl(drmfd_, DRM_IOCTL_GEM_CLOSE, &gem_close);
+		}
+		drmModeFreeFB(fb);
+		return ok;
+	};
+
+	if (drmModePlanePtr plane = drmModeGetPlane(drmfd_, primaryPlaneId_))
+	{
+		if (plane->fb_id && matches(plane->fb_id))
+			guiFbId_ = plane->fb_id;
+		drmModeFreePlane(plane);
+	}
+	for (uint32_t id = 1; !guiFbId_ && id < 16384; id++)
+		if (matches(id))
+			guiFbId_ = id;
+
+	if (!guiFbId_)
+		return false;
+	gui_width_ = w;
+	gui_height_ = h;
+	return true;
+}
+
+/* Probe the monitor (reads its EDID) and choose the mode to drive it in:
+ * its preferred mode, or if that is bigger than 1080p (a 4K monitor) the
+ * biggest progressive mode up to 1920x1080, closest to 60 Hz. The HVS
+ * scaling and HDMI bandwidth for a 4K desktop aren't worth it for a GUI
+ * drawn at fb0 size, and the monitor scales 1080p up well enough. */
+bool DrmPreview::probeMode(drmModeModeInfo &mode)
+{
+	constexpr unsigned int max_w = 1920, max_h = 1080;
+	drmModeConnector *con = drmModeGetConnector(drmfd_, conId_);
+	if (!con)
+		return false;
+	bool found = false;
+	if (con->connection == DRM_MODE_CONNECTED && con->count_modes)
+	{
+		auto fits = [&](drmModeModeInfo const &m) {
+			return m.hdisplay <= max_w && m.vdisplay <= max_h && !(m.flags & DRM_MODE_FLAG_INTERLACE);
+		};
+		auto better = [](drmModeModeInfo const &a, drmModeModeInfo const &b) {
+			unsigned int area_a = a.hdisplay * a.vdisplay, area_b = b.hdisplay * b.vdisplay;
+			if (area_a != area_b)
+				return area_a > area_b;
+			return std::abs((int)a.vrefresh - 60) < std::abs((int)b.vrefresh - 60);
+		};
+		for (int i = 0; i < con->count_modes && !found; i++)
+		{
+			if ((con->modes[i].type & DRM_MODE_TYPE_PREFERRED) && fits(con->modes[i]))
+			{
+				mode = con->modes[i];
+				found = true;
+			}
+		}
+		for (int i = 0; i < con->count_modes && !found; i++)
+		{
+			if (!fits(con->modes[i]))
+				continue;
+			bool best = true;
+			for (int j = 0; j < con->count_modes && best; j++)
+				best = !(fits(con->modes[j]) && better(con->modes[j], con->modes[i]));
+			if (best)
+			{
+				mode = con->modes[i];
+				found = true;
+			}
+		}
+		if (!found)
+		{
+			mode = con->modes[0];
+			found = true;
+		}
+	}
+	drmModeFreeConnector(con);
+	return found;
+}
+
+void DrmPreview::updateLayout()
+{
+	if (!screen_width_ || !screen_height_)
+		return;
+	scale_ = std::min((double)screen_width_ / gui_width_, (double)screen_height_ / gui_height_);
+	off_x_ = (screen_width_ - (unsigned int)std::lround(gui_width_ * scale_)) / 2;
+	off_y_ = (screen_height_ - (unsigned int)std::lround(gui_height_ * scale_)) / 2;
+	x_ = off_x_ + std::lround(req_x_ * scale_);
+	y_ = off_y_ + std::lround(req_y_ * scale_);
+	width_ = std::lround(req_width_ * scale_);
+	height_ = std::lround(req_height_ * scale_);
+}
+
+/* Drive the monitor in `mode` with the GUI scaled to fit. Nothing is
+ * touched when the screen already shows the GUI as it should, which is
+ * the normal case of a camera booted on the monitor it is still using. */
+void DrmPreview::applyMode(drmModeModeInfo const &mode)
+{
+	bool same_mode = false, gui_on_primary = false;
+	if (drmModeCrtc *crtc = drmModeGetCrtc(drmfd_, crtcId_))
+	{
+		drmModeModeInfo const &cur = crtc->mode;
+		same_mode = crtc->mode_valid && cur.hdisplay == mode.hdisplay && cur.vdisplay == mode.vdisplay &&
+					cur.clock == mode.clock && cur.htotal == mode.htotal && cur.vtotal == mode.vtotal &&
+					cur.flags == mode.flags;
+		drmModeFreeCrtc(crtc);
+	}
+	if (drmModePlanePtr plane = drmModeGetPlane(drmfd_, primaryPlaneId_))
+	{
+		gui_on_primary = plane->fb_id == guiFbId_ && plane->crtc_id == crtcId_;
+		drmModeFreePlane(plane);
+	}
+
+	screen_width_ = mode.hdisplay;
+	screen_height_ = mode.vdisplay;
+	double old_scale = scale_;
+	unsigned int old_x = off_x_, old_y = off_y_;
+	updateLayout();
+
+	// The kernel draws fb0 1:1 from the top-left corner, so that is only
+	// right when fb0 is exactly the screen size, or when we placed it.
+	bool identity = mode.hdisplay == gui_width_ && mode.vdisplay == gui_height_;
+	bool placed_by_us = scale_ == old_scale && off_x_ == old_x && off_y_ == old_y && !first_fit_;
+	if (same_mode && gui_on_primary && (identity || placed_by_us))
+	{
+		first_fit_ = false;
+		return;
+	}
+
+	uint32_t blob = 0;
+	if (drmModeCreatePropertyBlob(drmfd_, &mode, sizeof(mode), &blob))
+	{
+		LOG(1, "DrmPreview: can't create mode blob: " << ERRSTR);
+		return;
+	}
+
+	unsigned int dst_w = std::lround(gui_width_ * scale_), dst_h = std::lround(gui_height_ * scale_);
+	uint32_t conn_obj = conId_;
+	drmModeAtomicReqPtr req = drmModeAtomicAlloc();
+	auto add = [&](uint32_t obj, uint32_t type, char const *name, uint64_t value) {
+		if (uint32_t id = propId(obj, type, name))
+			drmModeAtomicAddProperty(req, obj, id, value);
+		else
+			LOG(1, "DrmPreview: no property " << name);
+	};
+	add(crtcId_, DRM_MODE_OBJECT_CRTC, "MODE_ID", blob);
+	add(crtcId_, DRM_MODE_OBJECT_CRTC, "ACTIVE", 1);
+	add(conn_obj, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID", crtcId_);
+	add(primaryPlaneId_, DRM_MODE_OBJECT_PLANE, "FB_ID", guiFbId_);
+	add(primaryPlaneId_, DRM_MODE_OBJECT_PLANE, "CRTC_ID", crtcId_);
+	add(primaryPlaneId_, DRM_MODE_OBJECT_PLANE, "SRC_X", 0);
+	add(primaryPlaneId_, DRM_MODE_OBJECT_PLANE, "SRC_Y", 0);
+	add(primaryPlaneId_, DRM_MODE_OBJECT_PLANE, "SRC_W", (uint64_t)gui_width_ << 16);
+	add(primaryPlaneId_, DRM_MODE_OBJECT_PLANE, "SRC_H", (uint64_t)gui_height_ << 16);
+	add(primaryPlaneId_, DRM_MODE_OBJECT_PLANE, "CRTC_X", off_x_);
+	add(primaryPlaneId_, DRM_MODE_OBJECT_PLANE, "CRTC_Y", off_y_);
+	add(primaryPlaneId_, DRM_MODE_OBJECT_PLANE, "CRTC_W", dst_w);
+	add(primaryPlaneId_, DRM_MODE_OBJECT_PLANE, "CRTC_H", dst_h);
+	// Take the preview off until the next frame puts it in its new place.
+	add(planeId_, DRM_MODE_OBJECT_PLANE, "FB_ID", 0);
+	add(planeId_, DRM_MODE_OBJECT_PLANE, "CRTC_ID", 0);
+
+	int ret = drmModeAtomicCommit(drmfd_, req, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
+	drmModeAtomicFree(req);
+	drmModeDestroyPropertyBlob(drmfd_, blob);
+
+	if (ret)
+		LOG(1, "DrmPreview: setting " << mode.hdisplay << "x" << mode.vdisplay << "@" << mode.vrefresh
+									 << " failed: " << ERRSTR);
+	else
+		LOG(1, "DrmPreview: screen " << mode.hdisplay << "x" << mode.vdisplay << "@" << mode.vrefresh << ", GUI "
+									 << gui_width_ << "x" << gui_height_ << " scaled to " << dst_w << "x" << dst_h
+									 << "+" << off_x_ << "+" << off_y_ << ", preview " << width_ << "x" << height_
+									 << "+" << x_ << "+" << y_);
+	first_fit_ = false;
+}
+
+void DrmPreview::setupDisplayFit()
+{
+	if (drmSetClientCap(drmfd_, DRM_CLIENT_CAP_ATOMIC, 1))
+	{
+		LOG(1, "DrmPreview: no atomic modesetting, the screen won't follow monitor changes");
+		return;
+	}
+	findPrimaryPlane();
+	if (!primaryPlaneId_ || !findGuiFb())
+	{
+		LOG(1, "DrmPreview: no fb0 on the primary plane, the screen won't follow monitor changes");
+		return;
+	}
+
+	// cinemate places the preview in fb0 pixels; full screen otherwise.
+	req_x_ = options_->preview_x;
+	req_y_ = options_->preview_y;
+	req_width_ = options_->preview_width;
+	req_height_ = options_->preview_height;
+	if (options_->fullscreen || !req_width_ || !req_height_ || req_x_ + req_width_ > gui_width_ ||
+		req_y_ + req_height_ > gui_height_)
+	{
+		req_x_ = req_y_ = 0;
+		req_width_ = gui_width_;
+		req_height_ = gui_height_;
+	}
+	fit_enabled_ = true;
+
+	drmModeModeInfo mode;
+	if (probeMode(mode))
+		applyMode(mode);
+
+	hotplug_thread_ = std::thread(&DrmPreview::hotplugThread, this);
+}
+
+/* Watch for HDMI hotplug. The probe (an EDID read) happens here so the
+ * preview thread never waits on it; Show() applies the result. */
+void DrmPreview::hotplugThread()
+{
+	pthread_setname_np(pthread_self(), "drm-hotplug");
+	struct udev *udev = udev_new();
+	struct udev_monitor *mon = udev ? udev_monitor_new_from_netlink(udev, "udev") : nullptr;
+	if (!mon)
+	{
+		LOG(1, "DrmPreview: can't watch for monitor changes (udev)");
+		if (udev)
+			udev_unref(udev);
+		return;
+	}
+	udev_monitor_filter_add_match_subsystem_devtype(mon, "drm", nullptr);
+	udev_monitor_enable_receiving(mon);
+	struct pollfd pfd = { udev_monitor_get_fd(mon), POLLIN, 0 };
+
+	while (!stop_thread_)
+	{
+		if (poll(&pfd, 1, 500) <= 0 || !(pfd.revents & POLLIN))
+			continue;
+		struct udev_device *dev = udev_monitor_receive_device(mon);
+		if (!dev)
+			continue;
+		char const *hotplug = udev_device_get_property_value(dev, "HOTPLUG");
+		bool is_hotplug = hotplug && !strcmp(hotplug, "1");
+		udev_device_unref(dev);
+		if (!is_hotplug)
+			continue;
+
+		drmModeModeInfo mode;
+		if (probeMode(mode))
+		{
+			LOG(1, "DrmPreview: monitor connected, wants " << mode.hdisplay << "x" << mode.vdisplay << "@"
+														   << mode.vrefresh);
+			std::lock_guard<std::mutex> lock(pending_mutex_);
+			pending_mode_ = mode;
+			pending_ = true;
+		}
+		else
+			LOG(1, "DrmPreview: monitor disconnected");
+	}
+	udev_monitor_unref(mon);
+	udev_unref(udev);
 }
 
 // DRM doesn't seem to have userspace definitions of its enums, but the properties
@@ -481,6 +897,17 @@ void DrmPreview::makeBuffer(int fd, size_t size, StreamInfo const &info, Buffer 
 
 void DrmPreview::Show(int fd, libcamera::Span<uint8_t> span, StreamInfo const &info)
 {
+	if (fit_enabled_ && pending_.exchange(false))
+	{
+		std::optional<drmModeModeInfo> mode;
+		{
+			std::lock_guard<std::mutex> lock(pending_mutex_);
+			mode.swap(pending_mode_);
+		}
+		if (mode)
+			applyMode(*mode);
+	}
+
 	Buffer &buffer = buffers_[fd];
 	if (buffer.fd == -1)
 		makeBuffer(fd, span.size(), info, buffer);

@@ -9,9 +9,10 @@ preview_headers = files([
 
 enable_drm = get_option('enable_drm')
 drm_deps    = dependency('libdrm', required : false)
+udev_deps   = dependency('libudev', required : false)
 
-if enable_drm and drm_deps.found()
-    rpicam_app_dep += drm_deps
+if enable_drm and drm_deps.found() and udev_deps.found()
+    rpicam_app_dep += [drm_deps, udev_deps]
     rpicam_app_src += files([
         'drm_preview.cpp',
         'hdmi_utils.cpp'
