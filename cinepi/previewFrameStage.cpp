@@ -327,7 +327,9 @@ void previewFrameStage::blendOverlay(uint8_t *frame, const uint8_t *ov)
 			int r = px & 0xFF, g = (px >> 8) & 0xFF, b = (px >> 16) & 0xFF;
 
 			int oy = ((66 * r + 129 * g + 25 * b) >> 8) + 16;
-			yrow[x] = (uint8_t)((oy * a + yrow[x] * (255 - a)) / 255);
+			// Opaque pixels (false colour covers the whole frame) skip the
+			// divide.
+			yrow[x] = a == 255 ? (uint8_t)oy : (uint8_t)((oy * a + yrow[x] * (255 - a)) / 255);
 
 			// chroma is 2x2 subsampled; blend once per block
 			if (!(x & 1) && !(y & 1))
@@ -335,8 +337,16 @@ void previewFrameStage::blendOverlay(uint8_t *frame, const uint8_t *ov)
 				int ou = ((-38 * r - 74 * g + 112 * b) >> 8) + 128;
 				int ovv = ((112 * r - 94 * g - 18 * b) >> 8) + 128;
 				uint32_t cx = x / 2;
-				urow[cx] = (uint8_t)((ou * a + urow[cx] * (255 - a)) / 255);
-				vrow[cx] = (uint8_t)((ovv * a + vrow[cx] * (255 - a)) / 255);
+				if (a == 255)
+				{
+					urow[cx] = (uint8_t)ou;
+					vrow[cx] = (uint8_t)ovv;
+				}
+				else
+				{
+					urow[cx] = (uint8_t)((ou * a + urow[cx] * (255 - a)) / 255);
+					vrow[cx] = (uint8_t)((ovv * a + vrow[cx] * (255 - a)) / 255);
+				}
 			}
 		}
 	}
