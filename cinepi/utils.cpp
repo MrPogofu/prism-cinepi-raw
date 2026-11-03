@@ -43,11 +43,12 @@ bool disk_mounted(RawOptions const *options){
 
 /* ── Reel / clip numbering ────────────────────────────────────────────────
  *
- * Takes are named like a cinema camera's: A001C012_261103_cam0
+ * Takes are named like a cinema camera's: A001C012_261103_1430_cam0
  *   A       camera letter (--cam-letter)
  *   001     reel: goes up on the first take of a new day or on another drive
  *   C012    clip within the reel
  *   261103  date, YYMMDD
+ *   1430    time the take started, HHMM
  *
  * The counter has to outlive cinepi-raw (the old names were kept unique by
  * their time stamp, the new ones are not), so it lives in a small state file
@@ -60,6 +61,7 @@ struct ReelState {
     int         reel = 0;
     int         clip = 0;
     std::string date;          // YYMMDD of the last take
+    std::string hhmm;          // and its start time
     std::string disk;          // filesystem UUID of the last take's drive
     std::string port;          // camera port that allocated it
     long long   t = 0;         // when, unix seconds
@@ -134,6 +136,7 @@ void read_state(int fd, ReelState &st)
             if (k == "reel") st.reel = std::stoi(v);
             else if (k == "clip") st.clip = std::stoi(v);
             else if (k == "date") st.date = v;
+            else if (k == "hhmm") st.hhmm = v;
             else if (k == "disk") st.disk = v;
             else if (k == "port") st.port = v;
             else if (k == "t") st.t = std::stoll(v);
@@ -144,7 +147,7 @@ void read_state(int fd, ReelState &st)
 void write_state(int fd, const ReelState &st)
 {
     std::string text = "reel=" + std::to_string(st.reel) + "\nclip=" + std::to_string(st.clip) +
-                       "\ndate=" + st.date + "\ndisk=" + st.disk + "\nport=" + st.port +
+                       "\ndate=" + st.date + "\nhhmm=" + st.hhmm + "\ndisk=" + st.disk + "\nport=" + st.port +
                        "\nt=" + std::to_string(st.t) + "\n";
     if (ftruncate(fd, 0) == 0 && pwrite(fd, text.data(), text.size(), 0) == (ssize_t)text.size())
         fsync(fd);
@@ -159,8 +162,10 @@ void generate_filename(RawOptions *options, unsigned int /*clip_number*/,
     const std::string port = options->camPort.empty() ? "camX" : options->camPort;
 
     std::time_t now = std::time(nullptr);
-    char date[16];
+    char date[16], hhmm[8];
     std::strftime(date, sizeof(date), "%y%m%d", std::localtime(&now));
+    std::strftime(hhmm, sizeof(hhmm), "%H%M", std::localtime(&now));
+    std::string take_time = hhmm;
     const std::string disk = disk_id(options->mediaDest);
 
     /* One camera at a time: the second sensor of a dual rig runs its own
@@ -176,9 +181,12 @@ void generate_filename(RawOptions *options, unsigned int /*clip_number*/,
     int reel, clip;
     if (st.reel > 0 && st.port != port && now - st.t <= 3 && st.date == date && st.disk == disk) {
         /* The other sensor just opened this take: same reel and clip, its
-         * own _camN folder. */
+         * own _camN folder. Its time too, should the minute have ticked
+         * over in between. */
         reel = st.reel;
         clip = st.clip;
+        if (!st.hhmm.empty())
+            take_time = st.hhmm;
     } else {
         int disk_reel = 0, disk_clip = 0;
         std::error_code ec;
@@ -208,6 +216,7 @@ void generate_filename(RawOptions *options, unsigned int /*clip_number*/,
         st.reel = reel;
         st.clip = clip;
         st.date = date;
+        st.hhmm = take_time;
         st.disk = disk;
         st.port = port;
         st.t    = now;
@@ -218,8 +227,8 @@ void generate_filename(RawOptions *options, unsigned int /*clip_number*/,
         close(fd);   // drops the lock
 
     char filename[64];
-    snprintf(filename, sizeof(filename), "%c%03dC%03d_%s_%s",
-             letter, reel, clip, date, port.c_str());
+    snprintf(filename, sizeof(filename), "%c%03dC%03d_%s_%s_%s",
+             letter, reel, clip, date, take_time.c_str(), port.c_str());
     options->folder = filename;
 }
 
