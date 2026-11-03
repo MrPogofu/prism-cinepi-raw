@@ -15,8 +15,11 @@
  * frame_seq before and after copying and retry on mismatch/odd values.
  *
  * The overlay is written by the reader process using overlay_seq with the
- * same odd/even convention. Blending is skipped while overlay_seq is odd
- * and whenever overlay_enable == 0.
+ * same odd/even convention. This stage keeps a private copy of the last
+ * overlay it read whole, and blends that: a frame that lands while the
+ * reader is rewriting it shows the previous overlay instead of none, which
+ * used to blink the grids and meters off for a frame. Nothing is blended
+ * while overlay_enable == 0.
  *
  * Enable in the post-processing JSON:
  *
@@ -33,6 +36,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -116,7 +120,8 @@ public:
 
 private:
 	void unmapShm();
-	void blendOverlay(uint8_t *frame);
+	bool refreshOverlayCopy();
+	void blendOverlay(uint8_t *frame, const uint8_t *ov);
 
 	std::shared_ptr<spdlog::logger> console;
 
@@ -132,6 +137,13 @@ private:
 	uint8_t *shm_base_ = nullptr;
 	size_t shm_size_ = 0;
 	PreviewShmHeader *hdr_ = nullptr;
+
+	// last overlay read whole, and the overlay_seq it was read at; new
+	// overlays are read into overlay_scratch_ and swapped in when whole
+	std::vector<uint8_t> overlay_copy_;
+	std::vector<uint8_t> overlay_scratch_;
+	uint32_t overlay_copy_seq_ = 0;
+	bool overlay_copy_valid_ = false;
 };
 
 char const *previewFrameStage::Name() const
@@ -273,6 +285,9 @@ void previewFrameStage::Configure()
 
 	// Clear stale overlay pixels from a previous configuration.
 	memset(shm_base_ + hdr_->overlay_offset, 0, overlay_capacity);
+	overlay_copy_.assign(overlay_capacity, 0);
+	overlay_scratch_.assign(overlay_capacity, 0);
+	overlay_copy_valid_ = false;
 
 	__sync_synchronize();
 	hdr_->frame_seq = 2;
@@ -283,14 +298,13 @@ void previewFrameStage::Configure()
 
 // Blend the RGBA overlay from shared memory onto the YUV420 frame in place.
 // Straight (non-premultiplied) alpha, BT.601 limited-range conversion.
-void previewFrameStage::blendOverlay(uint8_t *frame)
+void previewFrameStage::blendOverlay(uint8_t *frame, const uint8_t *ov)
 {
 	const uint32_t w = std::min(hdr_->overlay_width, hdr_->width);
 	const uint32_t h = std::min(hdr_->overlay_height, hdr_->height);
 	const uint32_t ystride = hdr_->stride;
 	const uint32_t cstride = ystride / 2;
 	const uint32_t ovstride = hdr_->overlay_stride;
-	const uint8_t *ov = shm_base_ + hdr_->overlay_offset;
 
 	uint8_t *Y = frame;
 	uint8_t *U = Y + ystride * hdr_->height;
@@ -326,6 +340,31 @@ void previewFrameStage::blendOverlay(uint8_t *frame)
 			}
 		}
 	}
+}
+
+// Copy the shared overlay into overlay_copy_ when the reader has published a
+// new one. Same seqlock as the frame export, other way round: skip while
+// overlay_seq is odd, and throw the copy away if it moved while we read.
+// Either way the previous copy stays, so the blend always has a whole
+// overlay. Costs one memcpy per overlay update (10 fps), not per frame.
+bool previewFrameStage::refreshOverlayCopy()
+{
+	uint32_t seq = hdr_->overlay_seq;
+	if ((seq & 1) || (overlay_copy_valid_ && seq == overlay_copy_seq_))
+		return overlay_copy_valid_;
+
+	__sync_synchronize();
+	size_t n = std::min(overlay_scratch_.size(), (size_t)hdr_->overlay_capacity);
+	memcpy(overlay_scratch_.data(), shm_base_ + hdr_->overlay_offset, n);
+	__sync_synchronize();
+
+	if (hdr_->overlay_seq == seq)
+	{
+		overlay_copy_.swap(overlay_scratch_);
+		overlay_copy_seq_ = seq;
+		overlay_copy_valid_ = true;
+	}
+	return overlay_copy_valid_;
 }
 
 bool previewFrameStage::Process(CompletedRequestPtr &completed_request)
@@ -366,11 +405,11 @@ void previewFrameStage::BlendDisplay(CompletedRequestPtr &completed_request)
 {
 	if (!stream_ || !hdr_ || !blend_overlay_)
 		return;
-	if (!hdr_->overlay_enable || (hdr_->overlay_seq & 1))
+	if (!hdr_->overlay_enable || !refreshOverlayCopy())
 		return;
 
 	BufferWriteSync w(app_, completed_request->buffers[stream_]);
-	blendOverlay(w.Get()[0].data());
+	blendOverlay(w.Get()[0].data(), overlay_copy_.data());
 }
 
 void previewFrameStage::Teardown()
