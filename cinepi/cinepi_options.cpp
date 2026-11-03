@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <utility>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -400,6 +401,28 @@ bool CinePiOptions::Parse(int argc, char *argv[])
                                 throw std::runtime_error("--cam-letter must be one letter A-Z");
                         RawOptions::camLetter = static_cast<char>(toupper(static_cast<unsigned char>(v[0])));
                         continue;
+                }
+
+                /* make / model / serial: who made the camera, for the DNG
+                 * Make, Model, UniqueCameraModel and CameraSerialNumber --- */
+                {
+                        bool matched = false;
+                        for (auto [flag, field] : { std::pair<const char *, std::string *>{ "--make", &make },
+                                                    { "--model", &model }, { "--serial", &serial } }) {
+                                const std::string f(flag);
+                                if (arg.rfind(f + "=", 0) == 0)
+                                        *field = arg.substr(f.size() + 1);
+                                else if (arg == f && i + 1 < argc)
+                                        *field = argv[++i];
+                                else if (arg == f)
+                                        throw std::runtime_error(f + " requires a value");
+                                else
+                                        continue;
+                                matched = true;
+                                break;
+                        }
+                        if (matched)
+                                continue;
                 }
 
                 /* hdmi-port ----------------------------------------------- */

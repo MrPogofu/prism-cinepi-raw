@@ -851,8 +851,10 @@ void DngEncoder::setup_encoder(const libcamera::StreamConfiguration &cfg,
     dng_info.make       = options_->make.empty() ? "Raspberry Pi" : options_->make;
     dng_info.model      = options_->model.empty() ? "CinePi Camera" : options_->model;
     dng_info.software   = "Libcamera;cinepi-raw";
-    dng_info.ucm        = options_->ucm.value_or("CinePi");
-    dng_info.serial     = getHwId();
+    dng_info.ucm        = options_->ucm.value_or(options_->make.empty() || options_->model.empty()
+                                             ? std::string("CinePi")
+                                             : options_->make + " " + options_->model);
+    dng_info.serial     = options_->serial.empty() ? getHwId() : options_->serial;
     dng_info.compression = COMPRESSION_NONE;   /* thumbnail; the raw image may be tiled */
 
     /* ──  Compressed CinemaDNG for this take  ─────────────────── */

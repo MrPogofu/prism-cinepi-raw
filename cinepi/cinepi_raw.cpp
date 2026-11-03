@@ -62,7 +62,9 @@ static void event_loop(CinePIRecorder &app, CinePIController &controller, CinePI
 	std::vector<std::shared_ptr<libcamera::Camera>> cameras = app.GetCameras();
 	if (cameras.size() == 0)
     	throw std::runtime_error("no cameras available");
-	app.GetOptions()->model = app.CameraModel();
+	// The DNG Model: --model when given (the camera's name), else the sensor.
+	if (app.GetOptions()->model.empty())
+		app.GetOptions()->model = app.CameraModel();
 
 	// True once this side has stopped the current take (buffer full, write
 	// error) and is waiting for the stop edge to come back through Redis.
