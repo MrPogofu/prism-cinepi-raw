@@ -3,6 +3,13 @@
 #include <libcamera/control_ids.h>
 #include <libcamera/formats.h>
 #include <sys/time.h> // Required for gettimeofday
+#include <sys/file.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <fstream>
+#include <sstream>
+#include <algorithm>
+#include <cctype>
 
 
 bool is_mounted(const char *mount_point) {
@@ -34,42 +41,186 @@ bool disk_mounted(RawOptions const *options){
 	return fs::exists(fs::path(options->mediaDest)) && is_mounted(options->mediaDest.c_str());
 }
 
-void generate_filename(RawOptions *options, unsigned int clip_number,
-                       const libcamera::ControlList &metadata)
+/* ── Reel / clip numbering ────────────────────────────────────────────────
+ *
+ * Takes are named like a cinema camera's: A001C012_261103_cam0
+ *   A       camera letter (--cam-letter)
+ *   001     reel: goes up on the first take of a new day or on another drive
+ *   C012    clip within the reel
+ *   261103  date, YYMMDD
+ *
+ * The counter has to outlive cinepi-raw (the old names were kept unique by
+ * their time stamp, the new ones are not), so it lives in a small state file
+ * in $HOME. The drive is scanned too, so a lost state file or a card shot on
+ * before can never hand out a name that is already taken.
+ */
+namespace {
+
+struct ReelState {
+    int         reel = 0;
+    int         clip = 0;
+    std::string date;          // YYMMDD of the last take
+    std::string disk;          // filesystem UUID of the last take's drive
+    std::string port;          // camera port that allocated it
+    long long   t = 0;         // when, unix seconds
+};
+
+std::string reel_state_path()
 {
-    /* 1. Time stamp -------------------------------------------------------- */
-    struct timeval tv;
-    gettimeofday(&tv, nullptr);
+    const char *home = getenv("HOME");
+    return std::string(home && *home ? home : "/home/pi") + "/.cinepi_reel";
+}
 
-    std::time_t    raw_time     = tv.tv_sec;
-    long           microseconds = tv.tv_usec;
+/* Filesystem UUID of the drive mounted at *mount*, or the device name when
+ * it has none. Changes when a different drive is plugged in. */
+std::string disk_id(std::string mount)
+{
+    while (mount.size() > 1 && mount.back() == '/')
+        mount.pop_back();
 
-    char time_string[32];
-    std::tm *time_info = std::localtime(&raw_time);
-    std::strftime(time_string, sizeof(time_string), "%y-%m-%d_%H%M%S", time_info);
+    std::ifstream mounts("/proc/mounts");
+    std::string line, device;
+    while (std::getline(mounts, line)) {
+        std::istringstream ss(line);
+        std::string dev, mnt;
+        if (ss >> dev >> mnt && mnt == mount)
+            device = dev;
+    }
+    if (device.empty())
+        return "";
 
-    /* 2. Frame number inside the current second (FF) ----------------------- */
-    double frameRate = 24.0;                       // fallback
-    if (!metadata.empty())
-        if (auto fd = metadata.get(libcamera::controls::FrameDuration);
-            fd && *fd > 0)
-            frameRate = 1e6 / static_cast<double>(*fd);      // µs
+    std::error_code ec;
+    fs::path real = fs::canonical(device, ec);
+    if (ec)
+        return device;
+    for (auto const &e : fs::directory_iterator("/dev/disk/by-uuid", ec)) {
+        std::error_code ec2;
+        if (fs::canonical(e.path(), ec2) == real)
+            return e.path().filename().string();
+    }
+    return real.filename().string();
+}
 
-    int frameNumber = static_cast<int>(
-                        (microseconds) / (1'000'000 / frameRate)) %
-                      static_cast<int>(frameRate);
+/* "A001C012_..." -> reel 1, clip 12 for letter A; false for anything else. */
+bool parse_take(const std::string &name, char letter, int &reel, int &clip)
+{
+    if (name.size() < 9 || name[0] != letter || name[4] != 'C' || name[8] != '_')
+        return false;
+    for (int i : {1, 2, 3, 5, 6, 7})
+        if (!isdigit(static_cast<unsigned char>(name[i])))
+            return false;
+    reel = std::stoi(name.substr(1, 3));
+    clip = std::stoi(name.substr(5, 3));
+    return true;
+}
 
-    /* 3. Assemble filename, incl. camera suffix ---------------------------- */
-    char filename[160];                            // plenty of room
-    const char *suffix = options->camPort.empty()
-                           ? "camX"                // debug default
-                           : options->camPort.c_str();
+void read_state(int fd, ReelState &st)
+{
+    std::string text;
+    char buf[512];
+    ssize_t n;
+    lseek(fd, 0, SEEK_SET);
+    while ((n = read(fd, buf, sizeof(buf))) > 0)
+        text.append(buf, n);
 
-    snprintf(filename, sizeof(filename),
-             "CINEPI_%s_F%02d_C%05d_%s",
-             time_string, frameNumber, clip_number, suffix);
+    std::istringstream ss(text);
+    std::string line;
+    while (std::getline(ss, line)) {
+        auto eq = line.find('=');
+        if (eq == std::string::npos)
+            continue;
+        std::string k = line.substr(0, eq), v = line.substr(eq + 1);
+        try {
+            if (k == "reel") st.reel = std::stoi(v);
+            else if (k == "clip") st.clip = std::stoi(v);
+            else if (k == "date") st.date = v;
+            else if (k == "disk") st.disk = v;
+            else if (k == "port") st.port = v;
+            else if (k == "t") st.t = std::stoll(v);
+        } catch (...) {}
+    }
+}
 
-    options->folder = filename;                    // store for later
+void write_state(int fd, const ReelState &st)
+{
+    std::string text = "reel=" + std::to_string(st.reel) + "\nclip=" + std::to_string(st.clip) +
+                       "\ndate=" + st.date + "\ndisk=" + st.disk + "\nport=" + st.port +
+                       "\nt=" + std::to_string(st.t) + "\n";
+    if (ftruncate(fd, 0) == 0 && pwrite(fd, text.data(), text.size(), 0) == (ssize_t)text.size())
+        fsync(fd);
+}
+
+} // namespace
+
+void generate_filename(RawOptions *options, unsigned int /*clip_number*/,
+                       const libcamera::ControlList & /*metadata*/)
+{
+    const char letter = options->camLetter;
+    const std::string port = options->camPort.empty() ? "camX" : options->camPort;
+
+    std::time_t now = std::time(nullptr);
+    char date[16];
+    std::strftime(date, sizeof(date), "%y%m%d", std::localtime(&now));
+    const std::string disk = disk_id(options->mediaDest);
+
+    /* One camera at a time: the second sensor of a dual rig runs its own
+     * cinepi-raw and allocates at the same moment. */
+    int fd = open(reel_state_path().c_str(), O_RDWR | O_CREAT, 0644);
+    if (fd >= 0)
+        flock(fd, LOCK_EX);
+
+    ReelState st;
+    if (fd >= 0)
+        read_state(fd, st);
+
+    int reel, clip;
+    if (st.reel > 0 && st.port != port && now - st.t <= 3 && st.date == date && st.disk == disk) {
+        /* The other sensor just opened this take: same reel and clip, its
+         * own _camN folder. */
+        reel = st.reel;
+        clip = st.clip;
+    } else {
+        int disk_reel = 0, disk_clip = 0;
+        std::error_code ec;
+        for (auto const &e : fs::directory_iterator(options->mediaDest, ec)) {
+            int r, c;
+            if (parse_take(e.path().filename().string(), letter, r, c)) {
+                disk_reel = std::max(disk_reel, r);
+                if (r == st.reel)
+                    disk_clip = std::max(disk_clip, c);
+            }
+        }
+
+        if (st.reel == 0 || st.date != date || st.disk != disk) {
+            reel = std::max(st.reel, disk_reel) + 1;
+            clip = 1;
+        } else {
+            reel = st.reel;
+            clip = std::max(st.clip, disk_clip) + 1;
+        }
+        if (clip > 999) {
+            reel++;
+            clip = 1;
+        }
+        if (reel > 999)
+            reel = 1;
+
+        st.reel = reel;
+        st.clip = clip;
+        st.date = date;
+        st.disk = disk;
+        st.port = port;
+        st.t    = now;
+        if (fd >= 0)
+            write_state(fd, st);
+    }
+    if (fd >= 0)
+        close(fd);   // drops the lock
+
+    char filename[64];
+    snprintf(filename, sizeof(filename), "%c%03dC%03d_%s_%s",
+             letter, reel, clip, date, port.c_str());
+    options->folder = filename;
 }
 
 

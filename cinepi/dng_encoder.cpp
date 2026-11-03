@@ -1536,6 +1536,11 @@ size_t DngEncoder::dng_save([[maybe_unused]] int                /*thread_num*/,
     /* ▸ CinemaDNG tag 0xC763  –  TimeCode (BCD) */
     ifd.addEntry(0xC763, TIFF_BYTE, 8, tc);
 
+    /* ▸ CinemaDNG tag 0xC789  –  ReelName: the take's name, which Resolve
+       shows as the clip's reel for conform. */
+    std::string reelName = options_->folder + '\0';
+    ifd.addEntry(0xC789, TIFF_ASCII, reelName.size(), reelName.data());
+
     /* DateTimeOriginal (also present in the EXIF sub-IFD) */
     ifd.addEntry(0x9003, TIFF_ASCII, 20, dateStr);
 
@@ -1779,8 +1784,8 @@ void DngEncoder::diskThread(int num)
         std::ostringstream oss;
         oss << options_->mediaDest << '/'
             << options_->folder << '/'
-            << options_->folder << '_'
-            << std::setw(9) << std::setfill('0') << disk_item.index 
+            << options_->folder << '.'
+            << std::setw(6) << std::setfill('0') << disk_item.index
             << ".dng";
 
         std::string filename = oss.str();

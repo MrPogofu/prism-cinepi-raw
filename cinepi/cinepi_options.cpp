@@ -387,6 +387,21 @@ bool CinePiOptions::Parse(int argc, char *argv[])
                         continue;
                 }
 
+                /* cam-letter: A..Z, first letter of take names --------------- */
+                if (arg.rfind("--cam-letter", 0) == 0) {
+                        std::string v;
+                        if (arg.rfind("--cam-letter=", 0) == 0)
+                                v = arg.substr(sizeof("--cam-letter=") - 1);
+                        else if (arg == "--cam-letter" && i + 1 < argc)
+                                v = argv[++i];
+                        else
+                                throw std::runtime_error("--cam-letter requires a value");
+                        if (v.size() != 1 || !isalpha(static_cast<unsigned char>(v[0])))
+                                throw std::runtime_error("--cam-letter must be one letter A-Z");
+                        RawOptions::camLetter = static_cast<char>(toupper(static_cast<unsigned char>(v[0])));
+                        continue;
+                }
+
                 /* hdmi-port ----------------------------------------------- */
                 if (arg.rfind("--hdmi-port=", 0) == 0) {
                         hdmi_port = std::stoi(arg.substr(sizeof("--hdmi-port=") - 1));

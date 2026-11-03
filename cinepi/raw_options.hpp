@@ -32,6 +32,7 @@ struct RawOptions : public VideoOptions
 
     /* sensor-local port name (“cam0” / “cam1”) – NEW */
     std::string    camPort;                 // filled by CinePiProcess
+    char           camLetter{'A'};          // first letter of take names (--cam-letter)
 
     /* ─── capture parameters ──────────────────────────────────── */
     bool        awbEn{};
