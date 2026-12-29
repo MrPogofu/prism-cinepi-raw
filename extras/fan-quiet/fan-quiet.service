@@ -1,0 +1,18 @@
+[Unit]
+Description=Keep the cooling fan quiet while Cinemate is recording
+After=redis-server.service
+Wants=redis-server.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/bin/fan-quiet.py
+# Put the real fan trip temperatures back however the service stops.
+ExecStopPost=/usr/bin/python3 /usr/local/bin/fan-quiet.py --restore
+Restart=always
+RestartSec=2
+User=root
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

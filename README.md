@@ -1,3 +1,39 @@
+# PR-585R recorder
+
+This is the recording software from my DIY cinema camera, the [Prism PR-585R](https://www.mrpogofu.com/creative-experiments/cinepi-project.html). The camera is built around a Raspberry Pi 5 and Will Whang's StarlightEye board (Sony IMX585).
+
+It is a modified version of [cinepi-raw](https://github.com/cinepi/cinepi-raw) by Csaba Nagy. I started from [Patrik Eriksson's version](https://github.com/Tiramisioux/cinepi-raw), which is the one that Cinemate uses, so a lot of the work in here is theirs.
+
+The main things that have been added are:
+
+- Lossless and lossy (3:1, 5:1 and 7:1) CinemaDNG
+- 24-bit stereo audio that is synced to the frames
+- Faster writing to the SSD for higher frame rates
+
+## Notes
+
+I've written up some notes on the different parts:
+
+- [Compression](docs/compression.md)
+- [Audio, including the mic board and fan noise](docs/audio.md)
+
+This was all made for my own camera so you will probably need to change some things to get it working on yours. The interface and the buttons are run by my version of Cinemate, which isn't included here. Without it you can start and stop recording using Redis:
+
+```bash
+redis-cli set is_recording 1 && redis-cli publish cp_controls is_recording   # start
+redis-cli set is_recording 0 && redis-cli publish cp_controls is_recording   # stop
+```
+
+The recordings get saved to `/media/RAW`.
+
+## Licence
+
+The code uses the BSD 2-Clause licence, which is in `license.txt`. The exception is `cinepi/lj92.c` by Andrew Baldwin, which has its own licence at the top of the file.
+
+---
+
+The rest of this page is the original cinepi-raw readme, including how to install it.
+
 ![cp_raw_banner](https://github.com/cinepi/cinepi-raw/assets/25234407/71591abc-f9b2-467e-806f-30557bcd1491)
 
 *fork of rpicam-apps that builds upon the rpicam-raw app, offering cinema dng recording capabillities and integration with REDIS offering an abstract "API" like layer for custom integrations / controls.*
@@ -69,7 +105,7 @@ sudo ldconfig
 ## Install cinepi-raw 
 
 ```shell
-git clone https://github.com/Tiramisioux/cinepi-raw.git && cd cinepi-raw && mkdir build && cd build && sudo meson setup && sudo ninja && cd ../.. && sudo meson install -C cinepi-raw/build && sudo ldconfig
+git clone https://github.com/MrPogofu/prism-cinepi-raw.git cinepi-raw && cd cinepi-raw && mkdir build && cd build && sudo meson setup && sudo ninja && cd ../.. && sudo meson install -C cinepi-raw/build && sudo ldconfig
 ```
 ### for pi 4:
 
@@ -128,7 +164,7 @@ The following flags extend the base `rpicam-apps` functionality with CinePi-rawâ
 
 - Manual writing of DNG tags. 
 
-- Frames are written uncompressed, for simple I/O.
+- Frames are uncompressed by default. See [compression](docs/compression.md) for the other modes.
 
 - Packs the 16 bit files to 12 bit, unless `--keep16` is used.
 
