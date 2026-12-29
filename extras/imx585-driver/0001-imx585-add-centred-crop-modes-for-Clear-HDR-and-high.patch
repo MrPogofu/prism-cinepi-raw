@@ -1,0 +1,294 @@
+From e996cb1dd2e997157ac817dca2a0c3cfd52a3369 Mon Sep 17 00:00:00 2001
+From: Mr Pogofu <76527330+MrPogofu@users.noreply.github.com>
+Date: Tue, 15 Sep 2026 02:16:33 +0200
+Subject: [PATCH 1/2] imx585: add centred crop modes for Clear HDR and
+ high-speed capture
+
+Add two sensor-side WINMODE crop modes. Each keeps its own minimum VMAX
+(window height + 90, the margin the full-frame 2250 has over 2160), so
+reading fewer rows per frame is what makes them faster:
+
+- 3456x1944 12-bit, Clear HDR (CCMP) only. Full-frame Clear HDR needs
+  VMAX 4500 and, at 3840 wide, RP1's ~380 Mpix/s line limit holds it
+  to ~22 fps. The 1.11x crop reaches ~27 fps without an RP1 overclock.
+
+- 2048x1152 12-bit, SDR. It reads out at ~127 fps on the 2079 Mbps/lane
+  link, but a Pi 5 running Cinemate only records ~92-95 fps of it, so a
+  new per-mode max_fps stretches its minimum VMAX to cap it at 90 fps
+  rather than advertise rates that drop frames.
+
+Reorder the mode table so each format's modes form one contiguous slice
+for get_mode_table(): SDR 12-bit [0..2], Clear HDR 12-bit [2..3],
+16-bit [4].
+
+There is no 10-bit 2x2 binned mode: with ADDMODE=binning and ADBIT=10-bit
+the sensor outputs a centred 2x crop instead of binning, so it is left
+out, with a note saying why.
+
+Tested on a Pi 5 at link-frequency=1039500000: a 60 s Clear HDR crop
+take at 24 fps and a 30 s 2K crop take at 90 fps, no dropped frames.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+---
+ imx585.c | 158 +++++++++++++++++++++++++++++++++++++++++++++++--------
+ 1 file changed, 135 insertions(+), 23 deletions(-)
+
+diff --git a/imx585.c b/imx585.c
+index 8afd45b..23b2f94 100644
+--- a/imx585.c
++++ b/imx585.c
+@@ -371,6 +371,8 @@ struct imx585_mode {
+ 	const u16 *hmax_table;
+ 	u16 min_hmax;       /* computed at runtime */
+ 	u32 min_vmax;       /* computed at runtime (fits 20-bit) */
++	u32 base_vmax;      /* min VMAX before HDR doubling; 0 = full-frame IMX585_VMAX_DEFAULT */
++	u8  max_fps;        /* recording cap, 0 = none; stretches min VMAX in imx585_update_hmax */
+ 
+ 	struct v4l2_rect crop;
+ 
+@@ -594,6 +596,34 @@ static const struct cci_reg_sequence common_normal_mode[] = {
+ 	IMX585_WIN_CROP_REGS_COMMON, \
+ 	{ IMX585_REG_PIX_VWIDTH, 2180 }  /* active + 20 to compensate for OB prepend */
+ 
++/*
++ * Centred readout windows for the crop modes: the full window's margins
++ * (PIX_HST 8, PIX_VST 12) plus half of the unused width/height. For the
++ * sizes below every value stays inside the SRM restrictions listed with
++ * IMX585_REG_WINMODE (HST even, HWIDTH /16, VST and VWIDTH /4).
++ *
++ * The sensor only reads the window's rows, so a crop's minimum VMAX is
++ * its height + 90 (the margin the 4K default 2250 has over 2160) instead
++ * of the full-frame 2250. Fewer rows per frame is what makes them faster.
++ */
++#define IMX585_CROP_2K_WIDTH            2048U
++#define IMX585_CROP_2K_HEIGHT           1152U
++#define IMX585_HDR_CROP_WIDTH           3456U
++#define IMX585_HDR_CROP_HEIGHT          1944U
++#define IMX585_CROP_VMAX(h)             ((h) + 90)
++/*
++ * The 2048x1152 crop reads out at ~127 fps, but with Cinemate running a
++ * Pi 5 records only ~92-95 fps of it (drops above that, CPU-bound). Cap it
++ * where every frame lands rather than advertise rates that drop.
++ */
++#define IMX585_CROP_2K_MAX_FPS          90
++#define IMX585_WIN_CROP_REGS_CENTRED(w, h) \
++	{ IMX585_REG_WINMODE,    IMX585_WINMODE_CROP }, \
++	{ IMX585_REG_PIX_HST,    8 + (IMX585_PIXEL_ARRAY_WIDTH - (w)) / 2 }, \
++	{ IMX585_REG_PIX_HWIDTH, (w) }, \
++	{ IMX585_REG_PIX_VST,    12 + (IMX585_PIXEL_ARRAY_HEIGHT - (h)) / 2 }, \
++	{ IMX585_REG_PIX_VWIDTH, (h) }
++
+ /* All-pixel 4K, 12-bit */
+ static const struct cci_reg_sequence mode_4k_regs_12bit[] = {
+ 	{ CCI_REG8(0x301b), 0x00 }, /* ADDMODE non-binning */
+@@ -623,6 +653,36 @@ static const struct cci_reg_sequence mode_1080_regs_12bit[] = {
+ 	IMX585_WIN_CROP_REGS_12BIT,
+ };
+ 
++/*
++ * No 10-bit 2x2-binned mode: with ADDMODE=binning and ADBIT=10-bit the
++ * sensor does not bin (tested 2026-09-15 on a Pi 5) — the 1920x1080
++ * buffer is a centred 2x crop of the full-res readout instead. Binning
++ * is 12-bit only; for 10-bit high speed use the 2048x1152 crop mode.
++ */
++
++/* 2048x1152 centred crop, 12-bit */
++static const struct cci_reg_sequence mode_crop_2k_regs_12bit[] = {
++	{ CCI_REG8(0x301b), 0x00 }, /* ADDMODE non-binning */
++	{ CCI_REG8(0x3022), 0x02 }, /* ADBIT 12-bit */
++	{ IMX585_REG_MDBIT, 0x01 }, /* MDBIT 12-bit */
++	{ CCI_REG8(0x30d5), 0x04 }, /* DIG_CLP_VSTART non-binning */
++	IMX585_WIN_CROP_REGS_CENTRED(IMX585_CROP_2K_WIDTH, IMX585_CROP_2K_HEIGHT),
++};
++
++/*
++ * 3456x1944 centred crop, 12-bit, for Clear HDR (CCMP). Full-frame Clear
++ * HDR needs VMAX 4500 and, at 3840 wide, RP1's ~380 Mpix/s line limit
++ * holds it to ~22 fps. 1944 rows (VMAX 2 x 2034) that are 3456 wide get
++ * it to ~27 fps without overclocking RP1.
++ */
++static const struct cci_reg_sequence mode_hdr_crop_regs_12bit[] = {
++	{ CCI_REG8(0x301b), 0x00 }, /* ADDMODE non-binning */
++	{ CCI_REG8(0x3022), 0x02 }, /* ADBIT 12-bit */
++	{ IMX585_REG_MDBIT, 0x01 }, /* MDBIT 12-bit */
++	{ CCI_REG8(0x30d5), 0x04 }, /* DIG_CLP_VSTART non-binning */
++	IMX585_WIN_CROP_REGS_CENTRED(IMX585_HDR_CROP_WIDTH, IMX585_HDR_CROP_HEIGHT),
++};
++
+ /*
+  * All-pixel 4K, 16-bit ClearHDR. Identical to the 12-bit table except
+  * PIX_VWIDTH is bumped to 2180 — see comment on IMX585_WIN_CROP_REGS_16BIT
+@@ -663,27 +723,42 @@ static const struct cci_reg_sequence mode_4k_regs_16bit[] = {
+  */
+ 
+ /*
+- * Mode array layout:
+- *   [0] 1080p binned (12-bit; ClearHDR FHD binning is unusable)
+- *   [1] 4K all-pixel for 12-bit formats (SDR + ClearHDR-12 CCMP).
+- *       Sensor-side WINMODE crop strips the OB region — buffer = active.
+- *   [2] 4K all-pixel for 16-bit ClearHDR. The sensor still emits 20 OB
+- *       rows at the top of the buffer in this format (CFE accepts every
+- *       CSI2 packet type because csi_dt=0 for RAW16, and no IMX585
+- *       register suppresses the H4+H5 OB-row output). Advertise height
+- *       = active + 20, set crop.top = 20 so libcamera/BE skip the OB.
++ * Mode array layout — get_mode_table() hands out contiguous slices:
++ *   [0] 1080p binned, 12-bit
++ *   [1] 2048x1152 centred crop, 12-bit
++ *   [2] 4K all-pixel, 12-bit
++ *   [3] 3456x1944 centred crop, 12-bit (Clear HDR only)
++ *   [4] 4K all-pixel, 16-bit ClearHDR
++ *
++ *   SDR 12-bit: [0..2]   Clear HDR 12-bit CCMP: [2..3]   16-bit: [4]
+  *
+- * get_mode_table() routes 12-bit → modes [0..1], 16-bit → mode [2].
++ * [0]: ClearHDR FHD binning is unusable, so it is SDR only.
++ * [2] and the crops: sensor-side WINMODE crop strips the OB region —
++ *     buffer = active.
++ * [4]: the sensor still emits 20 OB rows at the top of the buffer in this
++ *     format (CFE accepts every CSI2 packet type because csi_dt=0 for
++ *     RAW16, and no IMX585 register suppresses the H4+H5 OB-row output).
++ *     Advertise height = active + 20, set crop.top = 20 so libcamera/BE
++ *     skip the OB.
+  */
+ enum imx585_mode_id {
+ 	IMX585_MODE_1080P_12BIT,
++	IMX585_MODE_CROP_2K_12BIT,
+ 	IMX585_MODE_4K_12BIT,
++	IMX585_MODE_HDR_CROP_12BIT,
+ 	IMX585_MODE_4K_16BIT_HDR,
+ };
+ 
++#define IMX585_CENTRED_CROP(w, h) { \
++	.left = (IMX585_PIXEL_ARRAY_WIDTH - (w)) / 2, \
++	.top = (IMX585_PIXEL_ARRAY_HEIGHT - (h)) / 2, \
++	.width = (w), \
++	.height = (h), \
++}
++
+ static struct imx585_mode supported_modes[] = {
+-	{
+-		/* 1080p60 2x2 binning, 12-bit */
++	[IMX585_MODE_1080P_12BIT] = {
++		/* 1080p 2x2 binning, 12-bit */
+ 		.width = IMX585_PIXEL_ARRAY_WIDTH / 2,   /* 1920 */
+ 		.height = IMX585_PIXEL_ARRAY_HEIGHT / 2, /* 1080 */
+ 		.hmax_div = 1,
+@@ -701,8 +776,24 @@ static struct imx585_mode supported_modes[] = {
+ 			.regs = mode_1080_regs_12bit,
+ 		},
+ 	},
+-	{
+-		/* 4K60 all-pixel, 12-bit (SDR + ClearHDR-12 CCMP) */
++	[IMX585_MODE_CROP_2K_12BIT] = {
++		/* 2048x1152 centred crop (1.875x), 12-bit — high-speed */
++		.width = IMX585_CROP_2K_WIDTH,
++		.height = IMX585_CROP_2K_HEIGHT,
++		.hmax_div = 1,
++		.hmax_table = HMAX_table_4lane_4K_12bit,
++		.min_hmax = 550,            /* overwritten at runtime */
++		.min_vmax = IMX585_CROP_VMAX(IMX585_CROP_2K_HEIGHT),
++		.base_vmax = IMX585_CROP_VMAX(IMX585_CROP_2K_HEIGHT),
++		.max_fps = IMX585_CROP_2K_MAX_FPS,
++		.crop = IMX585_CENTRED_CROP(IMX585_CROP_2K_WIDTH, IMX585_CROP_2K_HEIGHT),
++		.reg_list = {
++			.num_of_regs = ARRAY_SIZE(mode_crop_2k_regs_12bit),
++			.regs = mode_crop_2k_regs_12bit,
++		},
++	},
++	[IMX585_MODE_4K_12BIT] = {
++		/* 4K all-pixel, 12-bit (SDR + ClearHDR-12 CCMP) */
+ 		.width = IMX585_PIXEL_ARRAY_WIDTH,   /* 3840 */
+ 		.height = IMX585_PIXEL_ARRAY_HEIGHT, /* 2160 */
+ 		.hmax_div = 1,
+@@ -720,9 +811,24 @@ static struct imx585_mode supported_modes[] = {
+ 			.regs = mode_4k_regs_12bit,
+ 		},
+ 	},
+-	{
++	[IMX585_MODE_HDR_CROP_12BIT] = {
++		/* 3456x1944 centred crop (1.11x), 12-bit, ClearHDR CCMP only */
++		.width = IMX585_HDR_CROP_WIDTH,
++		.height = IMX585_HDR_CROP_HEIGHT,
++		.hmax_div = 1,
++		.hmax_table = HMAX_table_4lane_4K_12bit,
++		.min_hmax = 550,            /* overwritten at runtime */
++		.min_vmax = IMX585_CROP_VMAX(IMX585_HDR_CROP_HEIGHT),
++		.base_vmax = IMX585_CROP_VMAX(IMX585_HDR_CROP_HEIGHT),
++		.crop = IMX585_CENTRED_CROP(IMX585_HDR_CROP_WIDTH, IMX585_HDR_CROP_HEIGHT),
++		.reg_list = {
++			.num_of_regs = ARRAY_SIZE(mode_hdr_crop_regs_12bit),
++			.regs = mode_hdr_crop_regs_12bit,
++		},
++	},
++	[IMX585_MODE_4K_16BIT_HDR] = {
+ 		/*
+-		 * 4K60 all-pixel, 16-bit ClearHDR. Buffer height = active
++		 * 4K all-pixel, 16-bit ClearHDR. Buffer height = active
+ 		 * 2160 + 2*20 padding so pisp.cpp's centered aspect crop
+ 		 * lands at offset 20 and skips both the 20-row OB prepend
+ 		 * and the equal margin below. The 16-bit reg sequence sets
+@@ -982,11 +1088,11 @@ static inline void get_mode_table(struct imx585 *imx585, unsigned int code,
+ 			if (imx585->clear_hdr) {
+ 				if (imx585->clearhdr_ccmp) {
+ 					*mode_list = &supported_modes[IMX585_MODE_4K_12BIT];
+-					*num_modes = 1;
++					*num_modes = 2; /* 4K + HDR crop */
+ 				}
+ 			} else {
+ 				*mode_list = supported_modes;     /* binned + 4K 12-bit */
+-				*num_modes = 2;
++				*num_modes = 3; /* binned 1080p, 2K crop, 4K */
+ 			}
+ 		} else if (code == MEDIA_BUS_FMT_Y10_1X10 && !imx585->clear_hdr) {
+ 			*mode_list = supported_10bit_modes;   /* 4K 10-bit */
+@@ -1021,11 +1127,11 @@ static inline void get_mode_table(struct imx585 *imx585, unsigned int code,
+ 			if (imx585->clear_hdr) {
+ 				if (imx585->clearhdr_ccmp) {
+ 					*mode_list = &supported_modes[IMX585_MODE_4K_12BIT];
+-					*num_modes = 1;
++					*num_modes = 2; /* 4K + HDR crop */
+ 				}
+ 			} else {
+ 				*mode_list = supported_modes;         /* binned + 4K */
+-				*num_modes = 2;                       /* exclude 16-bit entry */
++				*num_modes = 3; /* binned 1080p, 2K crop, 4K */
+ 			}
+ 			break;
+ 		case MEDIA_BUS_FMT_SRGGB10_1X10:
+@@ -1210,7 +1316,7 @@ static void imx585_update_hmax(struct imx585 *imx585)
+ 	for (i = 0; i < ARRAY_SIZE(supported_modes); ++i) {
+ 		u32 h = supported_modes[i].hmax_table[imx585->link_freq_idx] *
+ 			lane_scale / supported_modes[i].hmax_div;
+-		u32 v = IMX585_VMAX_DEFAULT * hdr_scale;
++		u32 v = (supported_modes[i].base_vmax ?: IMX585_VMAX_DEFAULT) * hdr_scale;
+ 
+ 		/*
+ 		 * Clear HDR always does the dual HG+LG read, so the line readout
+@@ -1224,6 +1330,11 @@ static void imx585_update_hmax(struct imx585 *imx585)
+ 		if (imx585->clear_hdr)
+ 			h = max_t(u32, h, IMX585_HMAX_MIN_CLEARHDR * lane_scale);
+ 
++		/* A capped mode gets a VMAX long enough that it can't outrun the cap */
++		if (supported_modes[i].max_fps)
++			v = max_t(u32, v, ALIGN(DIV_ROUND_UP(IMX585_PIXEL_RATE,
++							  supported_modes[i].max_fps * h), 2));
++
+ 		supported_modes[i].min_hmax = h;
+ 		supported_modes[i].min_vmax = v;
+ 
+@@ -1234,9 +1345,10 @@ static void imx585_update_hmax(struct imx585 *imx585)
+ 	for (i = 0; i < ARRAY_SIZE(supported_10bit_modes); ++i) {
+ 		u32 h = supported_10bit_modes[i].hmax_table[imx585->link_freq_idx] *
+ 			lane_scale / supported_10bit_modes[i].hmax_div;
+-		u32 v = IMX585_VMAX_DEFAULT * hdr_scale;
++		u32 v = (supported_10bit_modes[i].base_vmax ?: IMX585_VMAX_DEFAULT) * hdr_scale;
+ 
+-		if (imx585->link_freq_idx == IMX585_LINK_FREQ_1039MHZ)
++		if (imx585->link_freq_idx == IMX585_LINK_FREQ_1039MHZ &&
++		    !supported_10bit_modes[i].base_vmax)
+ 			v = 2200 * hdr_scale;
+ 
+ 		supported_10bit_modes[i].min_hmax = h;
+-- 
+2.39.5
+

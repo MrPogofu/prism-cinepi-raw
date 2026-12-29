@@ -1,0 +1,20 @@
+# Publishes RP1 clk_sys for libcamera, which scales the PiSP front-end pixel
+# limit to it (libcamera-rp1-clock.patch). The clock lives in debugfs, which is
+# root only, and cinepi-raw runs as pi. Without this file libcamera keeps the
+# stock limit, so the failure mode is "slower", never "corrupt".
+#
+# Install: sudo cp rp1-clock-export.service /etc/systemd/system/
+#          sudo systemctl enable rp1-clock-export.service
+[Unit]
+Description=Publish RP1 clk_sys for libcamera's front-end pixel limit
+DefaultDependencies=no
+After=sys-kernel-debug.mount
+Before=cinemate-autostart.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'cat /sys/kernel/debug/clk/clk_sys/clk_rate > /run/rp1-clk-sys-hz.tmp && mv /run/rp1-clk-sys-hz.tmp /run/rp1-clk-sys-hz'
+
+[Install]
+WantedBy=multi-user.target

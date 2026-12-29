@@ -1,0 +1,116 @@
+From 6a796b33cad684dd9fb3bec8de32e950232c57ae Mon Sep 17 00:00:00 2001
+From: Mr Pogofu <76527330+MrPogofu@users.noreply.github.com>
+Date: Tue, 27 Oct 2026 00:39:23 +0100
+Subject: [PATCH 2/2] imx585: add a 3840x1600 (2.40:1) scope crop mode
+
+Full-width centred crop, 1600 of the 2160 rows, 12-bit SDR. Its minimum
+VMAX is 1690 instead of the full frame 2250, so a scope framing reads
+out, processes and stores 25% less per frame than full 4K with the sides
+untouched. SDR 12-bit is now modes [0..3]; Clear HDR 12-bit [3..4].
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ imx585.c | 44 ++++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 38 insertions(+), 6 deletions(-)
+
+diff --git a/imx585.c b/imx585.c
+index 23b2f94..8fd8842 100644
+--- a/imx585.c
++++ b/imx585.c
+@@ -608,6 +608,8 @@ static const struct cci_reg_sequence common_normal_mode[] = {
+  */
+ #define IMX585_CROP_2K_WIDTH            2048U
+ #define IMX585_CROP_2K_HEIGHT           1152U
++#define IMX585_CROP_SCOPE_WIDTH         3840U
++#define IMX585_CROP_SCOPE_HEIGHT        1600U
+ #define IMX585_HDR_CROP_WIDTH           3456U
+ #define IMX585_HDR_CROP_HEIGHT          1944U
+ #define IMX585_CROP_VMAX(h)             ((h) + 90)
+@@ -669,6 +671,19 @@ static const struct cci_reg_sequence mode_crop_2k_regs_12bit[] = {
+ 	IMX585_WIN_CROP_REGS_CENTRED(IMX585_CROP_2K_WIDTH, IMX585_CROP_2K_HEIGHT),
+ };
+ 
++/*
++ * 3840x1600 centred crop (2.40:1 scope), 12-bit. Full width, 1600 of the
++ * 2160 rows: VMAX 1690 instead of 2250, so 25% less readout time, ISP
++ * work, CPU and disk per frame than full 4K for a scope framing.
++ */
++static const struct cci_reg_sequence mode_crop_scope_regs_12bit[] = {
++	{ CCI_REG8(0x301b), 0x00 }, /* ADDMODE non-binning */
++	{ CCI_REG8(0x3022), 0x02 }, /* ADBIT 12-bit */
++	{ IMX585_REG_MDBIT, 0x01 }, /* MDBIT 12-bit */
++	{ CCI_REG8(0x30d5), 0x04 }, /* DIG_CLP_VSTART non-binning */
++	IMX585_WIN_CROP_REGS_CENTRED(IMX585_CROP_SCOPE_WIDTH, IMX585_CROP_SCOPE_HEIGHT),
++};
++
+ /*
+  * 3456x1944 centred crop, 12-bit, for Clear HDR (CCMP). Full-frame Clear
+  * HDR needs VMAX 4500 and, at 3840 wide, RP1's ~380 Mpix/s line limit
+@@ -726,11 +741,12 @@ static const struct cci_reg_sequence mode_4k_regs_16bit[] = {
+  * Mode array layout — get_mode_table() hands out contiguous slices:
+  *   [0] 1080p binned, 12-bit
+  *   [1] 2048x1152 centred crop, 12-bit
+- *   [2] 4K all-pixel, 12-bit
+- *   [3] 3456x1944 centred crop, 12-bit (Clear HDR only)
+- *   [4] 4K all-pixel, 16-bit ClearHDR
++ *   [2] 3840x1600 centred crop (scope), 12-bit
++ *   [3] 4K all-pixel, 12-bit
++ *   [4] 3456x1944 centred crop, 12-bit (Clear HDR only)
++ *   [5] 4K all-pixel, 16-bit ClearHDR
+  *
+- *   SDR 12-bit: [0..2]   Clear HDR 12-bit CCMP: [2..3]   16-bit: [4]
++ *   SDR 12-bit: [0..3]   Clear HDR 12-bit CCMP: [3..4]   16-bit: [5]
+  *
+  * [0]: ClearHDR FHD binning is unusable, so it is SDR only.
+  * [2] and the crops: sensor-side WINMODE crop strips the OB region —
+@@ -744,6 +760,7 @@ static const struct cci_reg_sequence mode_4k_regs_16bit[] = {
+ enum imx585_mode_id {
+ 	IMX585_MODE_1080P_12BIT,
+ 	IMX585_MODE_CROP_2K_12BIT,
++	IMX585_MODE_CROP_SCOPE_12BIT,
+ 	IMX585_MODE_4K_12BIT,
+ 	IMX585_MODE_HDR_CROP_12BIT,
+ 	IMX585_MODE_4K_16BIT_HDR,
+@@ -792,6 +809,21 @@ static struct imx585_mode supported_modes[] = {
+ 			.regs = mode_crop_2k_regs_12bit,
+ 		},
+ 	},
++	[IMX585_MODE_CROP_SCOPE_12BIT] = {
++		/* 3840x1600 centred crop (2.40:1 scope), 12-bit */
++		.width = IMX585_CROP_SCOPE_WIDTH,
++		.height = IMX585_CROP_SCOPE_HEIGHT,
++		.hmax_div = 1,
++		.hmax_table = HMAX_table_4lane_4K_12bit,
++		.min_hmax = 550,            /* overwritten at runtime */
++		.min_vmax = IMX585_CROP_VMAX(IMX585_CROP_SCOPE_HEIGHT),
++		.base_vmax = IMX585_CROP_VMAX(IMX585_CROP_SCOPE_HEIGHT),
++		.crop = IMX585_CENTRED_CROP(IMX585_CROP_SCOPE_WIDTH, IMX585_CROP_SCOPE_HEIGHT),
++		.reg_list = {
++			.num_of_regs = ARRAY_SIZE(mode_crop_scope_regs_12bit),
++			.regs = mode_crop_scope_regs_12bit,
++		},
++	},
+ 	[IMX585_MODE_4K_12BIT] = {
+ 		/* 4K all-pixel, 12-bit (SDR + ClearHDR-12 CCMP) */
+ 		.width = IMX585_PIXEL_ARRAY_WIDTH,   /* 3840 */
+@@ -1092,7 +1124,7 @@ static inline void get_mode_table(struct imx585 *imx585, unsigned int code,
+ 				}
+ 			} else {
+ 				*mode_list = supported_modes;     /* binned + 4K 12-bit */
+-				*num_modes = 3; /* binned 1080p, 2K crop, 4K */
++				*num_modes = 4; /* binned 1080p, 2K crop, scope crop, 4K */
+ 			}
+ 		} else if (code == MEDIA_BUS_FMT_Y10_1X10 && !imx585->clear_hdr) {
+ 			*mode_list = supported_10bit_modes;   /* 4K 10-bit */
+@@ -1131,7 +1163,7 @@ static inline void get_mode_table(struct imx585 *imx585, unsigned int code,
+ 				}
+ 			} else {
+ 				*mode_list = supported_modes;         /* binned + 4K */
+-				*num_modes = 3; /* binned 1080p, 2K crop, 4K */
++				*num_modes = 4; /* binned 1080p, 2K crop, scope crop, 4K */
+ 			}
+ 			break;
+ 		case MEDIA_BUS_FMT_SRGGB10_1X10:
+-- 
+2.39.5
+

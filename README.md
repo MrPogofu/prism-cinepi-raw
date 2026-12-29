@@ -8,12 +8,13 @@ The main things that have been added are:
 
 - Lossless and lossy (3:1, 5:1 and 7:1) CinemaDNG
 - 24-bit stereo audio that is synced to the frames
-- Faster writing to the SSD for higher frame rates
+- Higher frame rates, with 4K going from 44 fps to 60 fps
 
 ## Notes
 
 I've written up some notes on the different parts:
 
+- [Performance and frame rates](docs/performance.md)
 - [Compression](docs/compression.md)
 - [Audio, including the mic board and fan noise](docs/audio.md)
 

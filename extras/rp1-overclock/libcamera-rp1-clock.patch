@@ -1,0 +1,88 @@
+--- a/src/ipa/rpi/controller/controller.cpp
++++ b/src/ipa/rpi/controller/controller.cpp
+@@ -7,6 +7,9 @@
+ 
+ #include <assert.h>
+ 
++#include <fstream>
++#include <string>
++
+ #include <libcamera/base/file.h>
+ #include <libcamera/base/log.h>
+ 
+@@ -72,12 +75,9 @@
+ 			 * frames wider than ~16,000 pixels.
+ 			 */
+ 			/*
+-			 * PR-585R: RP1 clk_sys is raised from the stock 200MHz
+-			 * to 333MHz by the rp1-300mhz-fixed overlay. The CSI2->FE
+-			 * datapath moves 2 px per clk_sys cycle, so the ceiling
+-			 * scales 400 -> 666 Mpix/s. Keeping Raspberry Pi's ~95%
+-			 * derate for per-scanline overhead gives 633 Mpix/s.
+-			 * REVERTED TO STOCK 380 on 2026-09-01; overlay no longer loaded.
++			 * Stock RP1 clk_sys (200 MHz). PR-585R: getHardwareConfig()
++			 * rescales this to the clock actually running, so an RP1
++			 * overclock and this limit can never disagree.
+ 			 */
+ 			.minPixelProcessingTime = 1.0us / 380,
+ 			.dataBufferStrided = false,
+@@ -217,6 +217,43 @@
+ 	return target_;
+ }
+ 
++/*
++ * PR-585R: the PiSP front-end pixel rate follows RP1 clk_sys. The CSI2 -> FE
++ * datapath moves 2 px per clk_sys cycle, and the stock 380 Mpix/s at 200 MHz
++ * is 1.9 px/cycle after Raspberry Pi's derate for per-scanline overhead. An
++ * RP1 overclock raises clk_sys, so scale the same 1.9 to the clock really
++ * running, which pairs the limit with the overlay automatically: no overlay,
++ * stock limit.
++ *
++ * The clock comes from /run/rp1-clk-sys-hz (written at boot by
++ * rp1-clock-export.service, because debugfs is root only) or debugfs itself.
++ * If neither is readable the stock limit stands: a slower camera, never one
++ * that asks the front end for more than it can take.
++ */
++static libcamera::utils::Duration pispPixelTime(libcamera::utils::Duration stock)
++{
++	constexpr double kStockClockHz = 200e6;
++	for (const char *path : { "/run/rp1-clk-sys-hz", "/sys/kernel/debug/clk/clk_sys/clk_rate" }) {
++		std::ifstream f(path);
++		double hz = 0;
++		if (!(f >> hz))
++			continue;
++		if (hz < 150e6 || hz > 450e6) {
++			LOG(RPiController, Warning)
++				<< "RP1 clk_sys " << hz / 1e6 << " MHz from " << path
++				<< " is out of range; keeping the stock front-end rate";
++			return stock;
++		}
++		const libcamera::utils::Duration t = stock * (kStockClockHz / hz);
++		LOG(RPiController, Info)
++			<< "RP1 clk_sys " << hz / 1e6 << " MHz -> front end "
++			<< static_cast<int>(1.0e-6 / t.get<std::ratio<1>>()) << " Mpix/s";
++		return t;
++	}
++	LOG(RPiController, Info) << "RP1 clk_sys unreadable; stock front-end rate";
++	return stock;
++}
++
+ const Controller::HardwareConfig &Controller::getHardwareConfig() const
+ {
+ 	auto cfg = HardwareConfigMap.find(getTarget());
+@@ -226,5 +263,14 @@
+ 	 * on initialisation.
+ 	 */
+ 	ASSERT(cfg != HardwareConfigMap.end());
+-	return cfg->second;
++
++	if (getTarget() != "pisp")
++		return cfg->second;
++
++	static const HardwareConfig pisp = [&cfg]() {
++		HardwareConfig c = cfg->second;
++		c.minPixelProcessingTime = pispPixelTime(c.minPixelProcessingTime);
++		return c;
++	}();
++	return pisp;
+ }
